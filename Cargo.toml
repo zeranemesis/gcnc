@@ -1,0 +1,12 @@
+[package]
+name = "gcnc"
+version = "0.8.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/zeranemesis/gcnc"
+description = "Deterministic from-scratch pure-integer neural file compressor specialized for Nintendo GameCube discs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

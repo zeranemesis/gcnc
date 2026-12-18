@@ -1,0 +1,18 @@
+/target
+/testdata
+Cargo.lock
+
+# Never commit game images, archives, or binaries
+*.iso
+*.gcm
+*.rvz
+*.gcz
+*.wia
+*.wbfs
+*.gcnc
+*.dol
+*.szs
+*.thp
+*.tgc
+*.zip
+*.7z
