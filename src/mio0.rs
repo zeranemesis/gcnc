@@ -278,7 +278,8 @@ pub fn parse_nitro(src: &[u8]) -> Option<Parsed> {
     if !(64..=MAX_RAW).contains(&raw_len) || src.get(p)? >> 7 != 0 {
         return None;
     }
-    let mut raw = Vec::with_capacity(raw_len.min(src.len() * 9));
+    // Most candidates fail within a few bytes: grow on demand.
+    let mut raw = Vec::new();
     let mut tokens = Vec::new();
     let (mut mask, mut left, mut matches) = (0u8, 0u32, 0u32);
     while raw.len() < raw_len {
@@ -287,7 +288,7 @@ pub fn parse_nitro(src: &[u8]) -> Option<Parsed> {
             p += 1;
             left = 8;
             // Real encoders find something in the first hundreds of bytes.
-            if matches < 8 && p > 256 && raw.len() * 10 < p * 11 {
+            if (matches < 8 && p > 256 && raw.len() * 10 < p * 11) || raw.len() > p * 40 + 65536 {
                 return None;
             }
         }
@@ -619,10 +620,16 @@ impl SlideMatcher {
         const NONE: usize = usize::MAX;
         let mut best_pos = NONE;
         let mut cand = self.head[Self::hash3(raw, pos)];
+        // LZ11 matches are long: bound the comparisons of one search (part of the format).
+        let mut work = if style.0 >= 8 { 1 << 17 } else { usize::MAX };
         while cand >= min_pos as i32 {
             let c = cand as usize;
             if c < last && raw[c + best_len - 1] == raw[pos + best_len - 1] && raw[c] == raw[pos] {
                 let l = common(raw, c, pos, max_len);
+                let Some(rest) = work.checked_sub(l) else {
+                    break;
+                };
+                work = rest;
                 if l >= best_len.max(3) && !(nearest && l == best_len && best_pos != NONE) {
                     best_len = l;
                     best_pos = c;
@@ -850,7 +857,7 @@ pub fn encode_patch(m: &mut SlideMatcher, parsed: &Parsed, style: &mut Style) ->
         let far = parsed.layout != Layout::Blz
             && !parsed.tokens.iter().any(|t| matches!(t, Token::Match(1, _)));
         let first = style.0 & !Style::FAR | if far { Style::FAR } else { 0 };
-        best = overrides(m, parsed, Style(first));
+        best = overrides(m, parsed, Style(first), parsed.consumed);
         *style = Style(first);
         for flip in 1..4u8 {
             // Good enough: a search costs more than the few bytes it could still save.
@@ -858,18 +865,18 @@ pub fn encode_patch(m: &mut SlideMatcher, parsed: &Parsed, style: &mut Style) ->
                 break;
             }
             let other = Style(first ^ (flip & 1) * Style::NEAREST ^ (flip >> 1) * Style::GREEDY);
-            let trial = overrides(m, parsed, other);
+            let trial = overrides(m, parsed, other, best.len());
             if trial.len() < best.len() {
                 best = trial;
                 *style = other;
             }
         }
     } else {
-        best = overrides(m, parsed, *style);
+        best = overrides(m, parsed, *style, usize::MAX);
     }
     if !best.is_empty() && !parsed.layout.nitro() {
         let other = Style(style.0 ^ 1);
-        let trial = overrides(m, parsed, other);
+        let trial = overrides(m, parsed, other, best.len());
         if trial.len() < best.len() {
             best = trial;
             *style = other;
@@ -882,8 +889,11 @@ pub fn encode_patch(m: &mut SlideMatcher, parsed: &Parsed, style: &mut Style) ->
     patch
 }
 
-fn overrides(m: &mut SlideMatcher, parsed: &Parsed, style: Style) -> Vec<u8> {
+/// Overrides for `style`. A useless trial (`limit` bytes or more, or half of the stream) is cut
+/// short and padded to at least the size of the stream, so that it is never kept.
+fn overrides(m: &mut SlideMatcher, parsed: &Parsed, style: Style, limit: usize) -> Vec<u8> {
     let mut patch = Vec::new();
+    let mut packed = 0usize;
     m.reset(style);
     let max_len = parsed.layout.max_len(&parsed.side);
     let mut pos = 0usize;
@@ -902,6 +912,15 @@ fn overrides(m: &mut SlideMatcher, parsed: &Parsed, style: Style) -> Vec<u8> {
                     patch.extend_from_slice(&(dist - 1).to_le_bytes());
                 }
             }
+        }
+        packed += match actual {
+            Token::Literal => 9,
+            Token::Match(..) => 17,
+        };
+        // Neither a chance match in other data nor an unknown encoder is worth a full search.
+        if patch.len() >= limit || (parsed.layout.nitro() && patch.len() > 64 + packed / 16) {
+            patch.resize(patch.len().max(parsed.consumed), 0);
+            break;
         }
         pos = m.advance(&parsed.raw, pos, actual, style);
     }

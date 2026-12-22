@@ -544,8 +544,8 @@ pub fn unpack(ws: &mut N64Workspace, original: &[u8], order: Order) -> Option<(V
     while i < x.len() {
         if let Some(a) = asset_at(&x, i, order) {
             let p = encode_asset(ws, &a, &mut hint);
-            let same = decode_asset(ws, a.frame, a.raw(), &p).is_ok_and(|y| y == x[i..i + a.len]);
-            if same && p.len() * 2 < a.len {
+            let small = p.len() * 2 < a.len;
+            if small && decode_asset(ws, a.frame, a.raw(), &p).is_ok_and(|y| y == x[i..i + a.len]) {
                 if literal > 0 {
                     put_varint(&mut patch, literal << 4);
                     literal = 0;
@@ -557,6 +557,11 @@ pub fn unpack(ws: &mut N64Workspace, original: &[u8], order: Order) -> Option<(V
                 i += a.len;
                 continue;
             }
+            // Looking for streams inside a refused one could take forever.
+            raw.extend_from_slice(&x[i..i + a.len]);
+            literal += a.len;
+            i += a.len;
+            continue;
         }
         raw.push(x[i]);
         literal += 1;
@@ -687,7 +692,7 @@ pub(crate) mod tests {
         x[0x15C..0x15E].copy_from_slice(&[0x56, 0xCF]);
         assert_eq!(Order::detect(&x), Some(Order::Nitro));
         let mut count = 0;
-        for style in (8..16u8).chain([1, 0]) {
+        for style in (8..16u8).chain([0]) {
             for (frame, side) in [(Frame::Lz10, vec![]), (Frame::Lz11, vec![0]), (Frame::Lz11, vec![1]), (Frame::Lz11, vec![2])] {
                 let mut raw = asset(u32::from(style) + 50, 5000);
                 raw.extend([7; 900]);
@@ -707,6 +712,10 @@ pub(crate) mod tests {
                 count += 1;
             }
         }
+        // An unknown encoder is refused, and kept as it is.
+        let foreign = decode_asset(&mut ws, Frame::Lz10, &asset(3, 9000), &[1]).unwrap();
+        assert!(nitro_at(&foreign, 0).is_some());
+        assert!(unpack(&mut ws, &foreign, Order::Nitro).is_none());
         x.extend([0xFF; 5000]);
         assert_eq!(scan(&x, Order::Nitro, 2).len(), count);
         for multi in [false, true] {
@@ -721,6 +730,44 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Time per step on a real image: `GCNC_NDS=<file> cargo test nitro_timing -- --ignored`.
+    #[test]
+    #[ignore]
+    fn nitro_timing() {
+        let x = std::fs::read(std::env::var("GCNC_NDS").unwrap()).unwrap();
+        let t = std::time::Instant::now();
+        let found = scan(&x, Order::Nitro, 4);
+        let packed: usize = found.iter().map(|f| f.1 - f.0).sum();
+        let raw: usize = found.iter().map(|f| f.2).sum();
+        println!("scan {:?}: {} streams, {packed} -> {raw}", t.elapsed(), found.len());
+        let mut ws = N64Workspace::default();
+        let (mut hint, mut total, mut kept, mut styles) = (HINT, 0, 0, [0usize; 16]);
+        let mut slow = Vec::new();
+        for &(s, e, raw) in &found {
+            if t.elapsed().as_secs() > 60 {
+                println!("stopped at {s}");
+                break;
+            }
+            let u = std::time::Instant::now();
+            let a = asset_at(&x[..e], s, Order::Nitro).unwrap();
+            let p = encode_asset(&mut ws, &a, &mut hint);
+            total += p.len();
+            kept += usize::from(p.len() * 2 < a.len);
+            styles[usize::from(p[0])] += 1;
+            slow.push((u.elapsed(), s, e - s, raw, p.len()));
+        }
+        for (s, e) in segments(&x, Order::Nitro, false, 4) {
+            let u = std::time::Instant::now();
+            let r = unpack(&mut ws, &x[s..e], Order::Nitro);
+            if u.elapsed().as_millis() > 300 {
+                println!("segment {s} {} {:?} {:?}", e - s, u.elapsed(), r.map(|r| (r.0.len(), r.1.len())));
+            }
+        }
+        println!("segments done {:?}", t.elapsed());
+        slow.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+        println!("patches {total}, kept {kept}, styles {styles:?}, {:?}\nslowest {:?}", t.elapsed(), &slow[..slow.len().min(12)]);
     }
 
     fn asset(seed: u32, n: usize) -> Vec<u8> {

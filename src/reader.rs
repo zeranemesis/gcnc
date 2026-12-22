@@ -147,7 +147,7 @@ fn cached_block(
             }
             let rr = &idx.records[ref_id];
             let sub_packed = read_raw_record(f, idx, ref_id)?;
-            if sub_packed.first() == Some(&9) {
+            if sub_packed.first().is_some_and(|b| matches!(b, 9 | 20 | 22)) {
                 return Err("nested recipe not allowed".into());
             }
             let sub = mix::decode(ws, &sub_packed, rr.n)?;

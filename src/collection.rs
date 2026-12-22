@@ -1391,7 +1391,7 @@ impl Index {
                     let mut buf = vec![0; rr.size];
                     f.read_exact(&mut buf)?;
                     cursor = rr.at + rr.size as u64;
-                    if matches!(buf.first(), Some(9 | 12 | 15 | 16 | 20)) {
+                    if matches!(buf.first(), Some(9 | 12 | 15 | 16 | 20 | 22)) {
                         return Err("nested recipe not allowed".into());
                     }
                     ref_packed.push(buf);
