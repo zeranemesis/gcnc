@@ -34,6 +34,7 @@ mod scan_net;
 mod scan_symbols;
 mod selector;
 mod temporal;
+mod unzip;
 mod weights;
 mod zlib_repack;
 

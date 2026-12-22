@@ -1751,9 +1751,16 @@ pub(crate) fn pack_ncm_file(dst: &mut File, name: String, src: File, threads: us
     pack_ncm_inputs(dst, vec![(name, src)], threads)
 }
 
-fn pack_ncm(dst: &mut File, paths: &[String], threads: usize) -> Result<()> {
+fn pack_ncm(dst: &mut File, paths: &[String], threads: usize, tmp: &Path) -> Result<()> {
     let mut inputs = Vec::with_capacity(paths.len());
     for p in paths {
+        if let Some(files) = crate::unzip::members(Path::new(p), tmp)? {
+            for (name, f) in files {
+                println!("{p}: archiving its member {name:?}, not the zip wrapper");
+                inputs.push((name, f));
+            }
+            continue;
+        }
         let name = Path::new(p)
             .file_name()
             .ok_or("missing name")?
@@ -2634,7 +2641,7 @@ pub fn run(args: &[String]) -> Result<()> {
             return Err("threads must be 1..256".into());
         }
         let mut tmp = tempfile::NamedTempFile::new_in(crate::temp_dir_for(path))?;
-        pack_ncm(tmp.as_file_mut(), &args[4..], threads)?;
+        pack_ncm(tmp.as_file_mut(), &args[4..], threads, crate::temp_dir_for(path))?;
         let out_size = tmp.as_file().metadata()?.len();
         tmp.persist_noclobber(path).map_err(|e| e.error)?;
         println!(
