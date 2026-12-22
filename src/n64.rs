@@ -328,6 +328,9 @@ type Found = (usize, usize, usize);
 
 /// All containers of an image in cartridge order, sorted and disjoint.
 fn scan(x: &[u8], order: Order, threads: usize) -> Vec<Found> {
+    scan_with(x, threads, &|x, i| asset_at(x, i, order))
+}
+fn scan_with(x: &[u8], threads: usize, find: &(impl Fn(&[u8], usize) -> Option<Asset> + Sync)) -> Vec<Found> {
     const BLOCK: usize = 1 << 18;
     let last = x.len().saturating_sub(MIN_SLIDE);
     let found = crate::format::parallel_map(last.div_ceil(BLOCK), threads, |b| {
@@ -335,7 +338,7 @@ fn scan(x: &[u8], order: Order, threads: usize) -> Vec<Found> {
         let mut i = b * BLOCK;
         let end = last.min(i + BLOCK);
         while i < end {
-            if let Some(a) = asset_at(x, i, order) {
+            if let Some(a) = find(x, i) {
                 out.push((i, i + a.len, a.raw().len()));
                 i += a.len;
                 continue;
@@ -354,6 +357,20 @@ fn scan(x: &[u8], order: Order, threads: usize) -> Vec<Found> {
     out
 }
 
+/// Segments of DEFLATE streams (zlib, gzip or without header) in the image of any other console.
+/// Unlike `segments`, a hit needs no known cartridge around it: checksums or complete Huffman
+/// codes prove it.
+pub fn deflate_segments(x: &[u8], multi: bool, threads: usize) -> Vec<(usize, usize)> {
+    let found = scan_with(x, threads, &|x, i| {
+        let likely = match x[i] {
+            0x1F | 0x78 => is_candidate(x, i) || deflate::looks_like_deflate(x, i),
+            _ => deflate::looks_like_deflate(x, i),
+        };
+        if likely { asset_at(x, i, Order::Big) } else { None }
+    });
+    group(x, found, Order::Big, multi)
+}
+
 /// Split an image into segments: `(start, end)` ranges to hand to `unpack`, sorted and disjoint.
 /// Uncovered ranges are ordinary data; a byte-swapped image is covered entirely.
 pub fn segments(x: &[u8], order: Order, multi: bool, threads: usize) -> Vec<(usize, usize)> {
@@ -365,12 +382,16 @@ pub fn segments(x: &[u8], order: Order, multi: bool, threads: usize) -> Vec<(usi
         order.swap(&mut swapped);
         &swapped
     };
+    group(big, scan(big, order, threads), order, multi)
+}
+/// Join neighbouring streams of `big`, an image in cartridge order, into segments.
+fn group(big: &[u8], found: Vec<Found>, order: Order, multi: bool) -> Vec<(usize, usize)> {
     let width = order.width();
-    let limit = x.len() / width * width;
+    let limit = big.len() / width * width;
     let mut out: Vec<(usize, usize)> = Vec::new();
     // Open segment and its raw size.
     let mut open: Option<(usize, usize, usize)> = None;
-    for (start, end, raw) in scan(big, order, threads) {
+    for (start, end, raw) in found {
         // Keep whole words, so that swapping a segment is swapping the image.
         let (a, b) = (start / width * width, end.next_multiple_of(width));
         if b > limit {
@@ -412,7 +433,7 @@ pub fn segments(x: &[u8], order: Order, multi: bool, threads: usize) -> Vec<(usi
         keep
     });
     if order.width() > 1 {
-        let mut all = Vec::with_capacity(out.len() * 2 + x.len() / SEGMENT + 2);
+        let mut all = Vec::with_capacity(out.len() * 2 + big.len() / SEGMENT + 2);
         let mut at = 0;
         for (s, e) in out.into_iter().chain([(limit, limit)]) {
             while at < s {

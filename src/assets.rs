@@ -464,6 +464,42 @@ impl Map {
                 .chain(programs.iter().map(|&(s, e)| (s, e, Container::Blz)))
                 .collect();
             segments.sort_unstable_by_key(|s| s.0);
+            self.overlay(segments);
+            return;
+        }
+        self.parts = crate::n64::segments(x, order, multi, threads)
+            .into_iter()
+            .map(|(start, end)| Piece {
+                start,
+                end,
+                kind: Kind::Data,
+                video: vec![],
+                container: Container::N64(order),
+            })
+            .collect();
+        self.finalize(x, multi.into());
+    }
+    /// Isolate the DEFLATE streams of any other image, before ordinary cuts can break them. Videos
+    /// and recognized containers stay as they are.
+    pub(crate) fn split_deflate(&mut self, x: &[u8], multi: bool, threads: usize) {
+        let taken: Vec<_> = self
+            .parts
+            .iter()
+            .filter(|p| !p.video.is_empty() || p.container != Container::None)
+            .map(|p| (p.start, p.end))
+            .collect();
+        let segments = crate::n64::deflate_segments(x, multi, threads)
+            .into_iter()
+            .filter(|&(s, e)| {
+                let i = taken.partition_point(|p| p.1 <= s);
+                taken.get(i).is_none_or(|p| p.0 >= e)
+            })
+            .map(|(s, e)| (s, e, Container::N64(crate::n64::Order::Big)))
+            .collect();
+        self.overlay(segments);
+    }
+    /// Cut sorted, disjoint `segments` out of the parts.
+    fn overlay(&mut self, segments: Vec<(usize, usize, Container)>) {
             let mut segments = segments.into_iter().peekable();
             let mut out = Vec::with_capacity(self.parts.len());
             let mut at = 0;
@@ -497,19 +533,6 @@ impl Map {
                 }
             }
             self.parts = out;
-            return;
-        }
-        self.parts = crate::n64::segments(x, order, multi, threads)
-            .into_iter()
-            .map(|(start, end)| Piece {
-                start,
-                end,
-                kind: Kind::Data,
-                video: vec![],
-                container: Container::N64(order),
-            })
-            .collect();
-        self.finalize(x, multi.into());
     }
     fn add(&mut self, start: usize, n: usize, name: &str) {
         if n > 0 {

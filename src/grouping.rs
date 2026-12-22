@@ -30,7 +30,7 @@ fn anchors(f: &mut File, set: &mut HashSet<u64>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Anchors and unpacked size of one input, looking inside `.zip` files.
+/// Anchors and unpacked size of one input, looking inside `.zip` and `.gcz` files.
 fn sketch(path: &Path, tmp: &Path) -> std::result::Result<(HashSet<u64>, u64), String> {
     let run = || -> Result<(HashSet<u64>, u64)> {
         let mut files = match crate::unzip::members(path, tmp)? {

@@ -1762,7 +1762,7 @@ fn pack_ncm(dst: &mut File, paths: &[String], threads: usize, tmp: &Path) -> Res
     for p in paths {
         if let Some(files) = crate::unzip::members(Path::new(p), tmp)? {
             for (name, f) in files {
-                println!("{p}: archiving its member {name:?}, not the zip wrapper");
+                println!("{p}: archiving its member {name:?}, not the wrapper around it");
                 inputs.push((name, f));
             }
             continue;
@@ -1833,6 +1833,8 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                 }
                 if let Some(order) = n64 {
                     map.split_n64(&buf, order, multi, threads);
+                } else {
+                    map.split_deflate(&buf, multi, threads);
                 }
                 off += buf.len() as u64;
                 let keys = format::parallel_map(map.parts.len(), threads, |i| {
@@ -1934,6 +1936,8 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
             }
             if let Some(order) = n64 {
                 map.split_n64(&x, order, multi, threads);
+            } else {
+                map.split_deflate(&x, multi, threads);
             }
             offset += x.len() as u64;
 
@@ -3299,6 +3303,105 @@ fn gca5_golden_determinism() {
 #[cfg(test)]
 mod shared_tests {
     use super::*;
+    #[test]
+    fn deflate_streams_survive_ordinary_cuts() {
+        // A long noise-like stream behind a small header: content-defined cuts fall inside it.
+        let mut s = 7u32;
+        let raw: Vec<u8> = (0..400_000)
+            .map(|_| {
+                s = s.wrapping_mul(0x41C6_4E6D).wrapping_add(12345);
+                (s >> 24) as u8 & 0x3F
+            })
+            .collect();
+        let mut zlib = vec![0x78, 0x01];
+        for (i, part) in raw.chunks(65_535).enumerate() {
+            zlib.push(u8::from((i + 1) * 65_535 >= raw.len()));
+            zlib.extend((part.len() as u16).to_le_bytes());
+            zlib.extend((!(part.len() as u16)).to_le_bytes());
+            zlib.extend(part);
+        }
+        zlib.extend(crate::zlib_repack::adler32(&raw).to_be_bytes());
+        let mut x: Vec<u8> = (0..70_000u32).map(|i| (i / 7) as u8).collect();
+        x.extend(b"DKZF\0\x06\x1A\x80");
+        let start = x.len();
+        x.extend(&zlib);
+        let end = x.len();
+        x.extend((0..50_001u32).map(|i| (i / 5) as u8));
+        for multi in [false, true] {
+            let mut map = Map::scan_layout_ncm(&x, multi.into());
+            map.split_deflate(&x, multi, 2);
+            let mut at = 0;
+            for p in &map.parts {
+                assert!(p.start == at && p.end > at);
+                at = p.end;
+            }
+            assert_eq!(at, x.len());
+            assert!(map.parts.iter().any(|p| (p.start, p.end) == (start, end) && p.container != Container::None));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (src, arc) = (dir.path().join("a.iso"), dir.path().join("a.gcnc"));
+        std::fs::write(&src, &x).unwrap();
+        let name = |p: &Path| p.to_str().unwrap().to_string();
+        let mut f = File::create_new(&arc).unwrap();
+        pack_ncm(&mut f, &[name(&src)], 2, dir.path()).unwrap();
+        drop(f);
+        assert!(std::fs::metadata(&arc).unwrap().len() < raw.len() as u64 * 78 / 100);
+        let mut f = File::open(&arc).unwrap();
+        let mut back = Vec::new();
+        let index = Index::load(&mut f).unwrap();
+        index.restore(&mut f, &mut back, 0, None, 2).unwrap();
+        assert!(back == x);
+    }
+
+    /// Where the bytes of archives go: `GCNC_ARC="file;file" cargo test archive_floor -- --ignored`.
+    #[test]
+    #[ignore]
+    fn archive_floor() {
+        for path in std::env::var("GCNC_ARC").unwrap().split(';') {
+            let mut f = File::open(path).unwrap();
+            let index = Index::load(&mut f).unwrap();
+            let size = index.game_size(0).unwrap() as f64;
+            let mut kinds = std::collections::BTreeMap::new();
+            let (mut total, mut floor) = (0u64, [0u64; 4]);
+            for r in &index.records {
+                let mut head = [0; 2];
+                f.seek(SeekFrom::Start(r.at)).unwrap();
+                f.read_exact(&mut head[..r.size.min(2)]).unwrap();
+                let mode = if head[0] == 21 { head[1] } else { 0 };
+                let e = kinds.entry((head[0], mode, 10 * r.size / r.n)).or_insert([0u64; 2]);
+                e[0] += r.n as u64;
+                e[1] += r.size as u64;
+                total += r.size as u64;
+                for (f, limit) in floor.iter_mut().zip([95, 90, 80, 70]) {
+                    *f += if 100 * r.size >= limit * r.n { r.size as u64 } else { 0 };
+                }
+            }
+            let share = floor.map(|x| format!("{:.1}", 100.0 * x as f64 / size));
+            println!("{path}\t{size}\tpacked {:.1}%\tfrom records at >=95/90/80/70%: {}", 100.0 * total as f64 / size, share.join(" "));
+            // Game offsets of the ranges stored as they are.
+            let (mut at, mut run) = (0u64, (0u64, 0u64));
+            for &id in index.files[0].1.iter() {
+                let r = &index.records[id];
+                let mut head = [0; 1];
+                f.seek(SeekFrom::Start(r.at)).unwrap();
+                f.read_exact(&mut head).unwrap();
+                if head[0] == 0 && r.size > r.n {
+                    if run.1 != at {
+                        run.0 = at;
+                    }
+                    run.1 = at + r.n as u64;
+                } else if run.1 == at && run.1 - run.0 >= 1 << 16 {
+                    println!("    stored {:#x}..{:#x} {}", run.0, run.1, run.1 - run.0);
+                }
+                at += r.n as u64;
+            }
+            let mut kinds: Vec<_> = kinds.into_iter().collect();
+            kinds.sort_by_key(|k| std::cmp::Reverse(k.1[1]));
+            for ((id, mode, tenth), [n, size]) in kinds.into_iter().take(6) {
+                println!("    record {id} mode {mode} ratio 0.{tenth}: {n} -> {size}");
+            }
+        }
+    }
     #[test]
     fn ambiguous_boundaries_do_not_swallow_shared_ranges() {
         let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(|i| hash_piece(&[i; 100]));

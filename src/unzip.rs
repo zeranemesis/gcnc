@@ -1,7 +1,7 @@
-//! Open `.zip` inputs so that the games inside are modelled, not their DEFLATE bytes.
+//! Open `.zip` and `.gcz` inputs so that the games inside are modelled, not their DEFLATE bytes.
 //!
 //! The archive stores the members under their own names. The wrapper itself is not kept: ROM sets
-//! use TorrentZip, whose bytes are a function of the member names and contents alone.
+//! use TorrentZip, whose bytes are a function of the member names and contents alone. A `.gcz` gives back its disc image.
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -263,11 +263,18 @@ fn u32_at(x: &[u8], at: usize) -> u64 {
 /// Members of the zip at `path`, inflated into anonymous temporary files in `tmp`.
 /// `None` when this is not a zip that can be opened completely: the caller then keeps it as is.
 pub(crate) fn members(path: &Path, tmp: &Path) -> Result<Option<Vec<(String, File)>>> {
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+    let is = |ext: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if !is("zip") && !is("gcz") {
         return Ok(None);
     }
     let mut f = File::open(path)?;
-    match open(&mut f, tmp) {
+    let opened = if is("gcz") {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        open_gcz(&mut f, tmp).map(|x| vec![(format!("{name}.iso"), x)])
+    } else {
+        open(&mut f, tmp)
+    };
+    match opened {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.is::<std::io::Error>() => Err(e), // disk full or network loss, not a format issue
         Err(e) => {
@@ -345,6 +352,106 @@ fn open(f: &mut File, tmp: &Path) -> Result<Vec<(String, File)>> {
     }
     if out.is_empty() {
         return Err("no file inside".into());
+    }
+    Ok(out)
+}
+
+fn adler32(x: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for part in x.chunks(5552) {
+        for &v in part {
+            a += u32::from(v);
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    b << 16 | a
+}
+
+/// One GCZ block: stored, or a zlib stream. `hash` is the Adler-32 of the packed bytes.
+fn gcz_block(packed: &[u8], stored: bool, hash: u32, size: usize) -> Result<Vec<u8>> {
+    if adler32(packed) != hash {
+        return Err("GCZ block checksum differs".into());
+    }
+    if stored {
+        return if packed.len() == size { Ok(packed.to_vec()) } else { Err("bad stored GCZ block".into()) };
+    }
+    if packed.len() < 6 || packed[0] & 15 != 8 || packed[1] & 32 != 0 || (packed[0] as u32 * 256 + packed[1] as u32) % 31 != 0 {
+        return Err("bad zlib header".into());
+    }
+    let (body, sum) = packed[2..].split_at(packed.len() - 6);
+    let mut raw = Vec::with_capacity(size);
+    inflate(body, size as u64, &mut raw)?;
+    if adler32(&raw).to_be_bytes() != sum {
+        return Err("GCZ block content differs".into());
+    }
+    Ok(raw)
+}
+
+/// Disc image of a Dolphin `.gcz`: a 32-byte header, block offsets (top bit: stored), Adler-32 of
+/// every packed block, then the blocks.
+fn open_gcz(f: &mut File, tmp: &Path) -> Result<File> {
+    let file_size = f.metadata()?.len();
+    let mut h = [0; 32];
+    if file_size < 32 {
+        return Err("short GCZ header".into());
+    }
+    f.read_exact(&mut h)?;
+    let u64_at = |x: &[u8], at: usize| u64::from_le_bytes(x[at..at + 8].try_into().unwrap());
+    let (packed_size, size) = (u64_at(&h, 8), u64_at(&h, 16));
+    let (block, count) = (u32_at(&h, 24), u32_at(&h, 28));
+    let start = 32 + 12 * count;
+    if u32_at(&h, 0) != 0xB10B_C001
+        || !(512..=1 << 22).contains(&block)
+        || count == 0
+        || size.div_ceil(block) != count
+        || start.checked_add(packed_size) != Some(file_size)
+    {
+        return Err("not a complete GCZ image".into());
+    }
+    let (block, count) = (block as usize, count as usize);
+    let mut table = vec![0; 12 * count];
+    f.read_exact(&mut table)?;
+    let (offsets, hashes) = table.split_at(8 * count);
+    let at = |i: usize| if i == count { packed_size } else { u64_at(offsets, 8 * i) & !(1 << 63) };
+    if at(0) != 0 || (0..count).any(|i| at(i) > at(i + 1) || at(i + 1) - at(i) > 2 * block as u64 + 64) {
+        return Err("bad GCZ block table".into());
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let step = ((8 << 20) / block).max(1);
+    let mut out = tempfile::tempfile_in(tmp)?;
+    let mut left = size;
+    for first in (0..count).step_by(step) {
+        let last = (first + step).min(count);
+        let mut data = vec![0; (at(last) - at(first)) as usize];
+        f.read_exact(&mut data)?;
+        let ids: Vec<usize> = (first..last).collect();
+        let parts = std::thread::scope(|s| {
+            let workers: Vec<_> = ids
+                .chunks(ids.len().div_ceil(threads))
+                .map(|ids| {
+                    let (data, at) = (&data, &at);
+                    s.spawn(move || {
+                        let mut raw = Vec::with_capacity(ids.len() * block);
+                        for &i in ids {
+                            let packed = &data[(at(i) - at(first)) as usize..(at(i + 1) - at(first)) as usize];
+                            let stored = u64_at(offsets, 8 * i) >> 63 != 0;
+                            let hash = u32_at(hashes, 4 * i) as u32;
+                            raw.extend(gcz_block(packed, stored, hash, block).map_err(|e| e.to_string())?);
+                        }
+                        Ok::<_, String>(raw)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().expect("GCZ worker")).collect::<std::result::Result<Vec<_>, _>>()
+        })?;
+        for raw in parts {
+            // The last block is padded.
+            let n = left.min(raw.len() as u64) as usize;
+            out.write_all(&raw[..n])?;
+            left -= n as u64;
+        }
     }
     Ok(out)
 }
@@ -429,5 +536,47 @@ mod tests {
         bad[50] ^= 1;
         assert!(members(&write(dir.path(), "b.zip", &bad), dir.path()).unwrap().is_none());
         assert!(members(&write(dir.path(), "c.zip", &good[..40]), dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn gcz_images_are_checked_block_by_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks: Vec<Vec<u8>> = (0..5).map(|k| (0..512u32).map(|i| (i * 7 + k * 31) as u8).collect()).collect();
+        let size = 4 * 512 + 100;
+        let (mut table, mut hashes, mut data) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, x) in blocks.iter().enumerate() {
+            let packed = if i % 2 == 0 {
+                x.clone()
+            } else {
+                let stored = [&[0x78, 1, 1, 0, 2, 0xFF, 0xFD][..], x, &adler32(x).to_be_bytes()].concat();
+                assert_eq!(stored.len(), 523);
+                stored
+            };
+            let top = if i % 2 == 0 { 1u64 << 63 } else { 0 };
+            table.extend((data.len() as u64 | top).to_le_bytes());
+            hashes.extend(adler32(&packed).to_le_bytes());
+            data.extend(packed);
+        }
+        let mut good = 0xB10B_C001u32.to_le_bytes().to_vec();
+        good.extend([0; 4]);
+        good.extend((data.len() as u64).to_le_bytes());
+        good.extend((size as u64).to_le_bytes());
+        good.extend(512u32.to_le_bytes());
+        good.extend(5u32.to_le_bytes());
+        good.extend([table, hashes, data].concat());
+        let mut v = members(&write(dir.path(), "disc.GCZ", &good), dir.path()).unwrap().unwrap();
+        assert_eq!(v[0].0, "disc.iso");
+        let mut got = Vec::new();
+        v[0].1.rewind().unwrap();
+        v[0].1.read_to_end(&mut got).unwrap();
+        assert_eq!(got, blocks.concat()[..size]);
+        for i in (0..104).chain((104..good.len()).step_by(41)) {
+            let mut bad = good.clone();
+            bad[i] ^= 0x41;
+            // Bytes 4..8 (console) do not matter, a smaller size within the last block is valid.
+            let r = members(&write(dir.path(), "b.gcz", &bad), dir.path()).unwrap();
+            assert!(r.is_none() || i < 24, "{i}");
+        }
+        assert!(members(&write(dir.path(), "c.gcz", &good[..good.len() - 1]), dir.path()).unwrap().is_none());
     }
 }
