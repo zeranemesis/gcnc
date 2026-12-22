@@ -1048,7 +1048,7 @@ pub fn encode_record(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool) -> Vec<u8> {
     if x.len() < 64 || crate::ncm::is_truly_random(x) {
         return stored();
     }
-    let (filter, buf) = crate::asset_filter::select_lzrange_filter(x, ctr);
+    let (filter, buf) = crate::asset_filter::select_code_filter(x, ctr);
     let payload = encode_with_base(ws, buf.as_deref().unwrap_or(x), &[]);
     if payload.is_empty()
         || payload.len() + 2 >= x.len()
@@ -1074,7 +1074,7 @@ pub fn encode_base_record(
         return None;
     }
     // Both sides go through the filter, so shared code stays aligned.
-    let (id, buf) = crate::asset_filter::select_lzrange_filter(x, ctr);
+    let (id, buf) = crate::asset_filter::select_code_filter(x, ctr);
     let filtered = match (id, buf) {
         (0, _) | (_, None) => None,
         (id, Some(b)) => crate::asset_filter::apply_lzrange_filter(id, base).ok().map(|h| (id, b, h)),

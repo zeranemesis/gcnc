@@ -417,9 +417,9 @@ fn looks_like_x86(chunk: &[u8]) -> bool {
     calls * 200 > sample.len()
 }
 
-/// Select a universal pre-filter for `LzRange` (Record 10) across any CPU arch or game asset.
-/// Filter IDs: 0=None, 1=PPC, 2=ARM32, 3=ARM64, 4=x86 BCJ, 5=Stride4-Delta, 6=Stride2-Delta, 7=Stride4-Split, 8=Stride8-Split.
-pub fn select_lzrange_filter(chunk: &[u8], ctr: bool) -> (u8, Option<Vec<u8>>) {
+/// Select only a branch filter (IDs 1 to 4). `NCM` v5 models strides itself, and delta or split
+/// filters hide the byte order that its contexts rely on.
+pub fn select_code_filter(chunk: &[u8], ctr: bool) -> (u8, Option<Vec<u8>>) {
     if chunk.len() < 512 {
         return (0, None);
     }
@@ -447,6 +447,19 @@ pub fn select_lzrange_filter(chunk: &[u8], ctr: bool) -> (u8, Option<Vec<u8>>) {
         let mut buf = chunk.to_vec();
         x86_bcj(&mut buf, false);
         return (4, Some(buf));
+    }
+    (0, None)
+}
+
+/// Select a universal pre-filter for `LzRange` (Record 10) across any CPU arch or game asset.
+/// Filter IDs: 0=None, 1=PPC, 2=ARM32, 3=ARM64, 4=x86 BCJ, 5=Stride4-Delta, 6=Stride2-Delta, 7=Stride4-Split, 8=Stride8-Split.
+pub fn select_lzrange_filter(chunk: &[u8], ctr: bool) -> (u8, Option<Vec<u8>>) {
+    if chunk.len() < 512 {
+        return (0, None);
+    }
+    let code = select_code_filter(chunk, ctr);
+    if code.0 != 0 {
+        return code;
     }
     // Check structured numeric/texture/PCM stride only when strongly smoother than raw
     // (LZ already handles repeated structs well, so require a strong +45% smoothness win).
