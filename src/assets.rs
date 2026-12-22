@@ -17,6 +17,10 @@ pub enum Container {
     Lz11,
     Lz10,
     Zlib,
+    /// Segment of Nintendo 64 streams (`MIO0`, `Yay0`, `Yaz0`, DEFLATE variants).
+    N64(crate::n64::Order),
+    /// Program code compressed backwards (DS).
+    Blz,
 }
 pub struct Piece {
     pub start: usize,
@@ -438,6 +442,75 @@ fn parse_gc_fst_bytes(fst: &[u8], disc_len: u64) -> Option<Vec<(u64, u64, String
     Some(out)
 }
 impl Map {
+    /// Replace the parts of a Nintendo 64 image window with its compressed segments, found across
+    /// the whole window (streams would straddle ordinary content-defined cuts).
+    pub(crate) fn split_n64(
+        &mut self,
+        x: &[u8],
+        order: crate::n64::Order,
+        multi: bool,
+        threads: usize,
+    ) {
+        if order == crate::n64::Order::Nitro {
+            // Files keep their own cuts; segments may span several small ones.
+            let programs = crate::blz::programs(x);
+            let mut segments: Vec<_> = crate::n64::segments(x, order, multi, threads)
+                .into_iter()
+                .filter(|&(s, e)| {
+                    let i = programs.partition_point(|p| p.1 <= s);
+                    programs.get(i).is_none_or(|p| p.0 >= e)
+                })
+                .map(|(s, e)| (s, e, Container::N64(order)))
+                .chain(programs.iter().map(|&(s, e)| (s, e, Container::Blz)))
+                .collect();
+            segments.sort_unstable_by_key(|s| s.0);
+            let mut segments = segments.into_iter().peekable();
+            let mut out = Vec::with_capacity(self.parts.len());
+            let mut at = 0;
+            for mut p in std::mem::take(&mut self.parts) {
+                p.start = p.start.max(at);
+                while let Some(&(s, e, container)) = segments.peek().filter(|s| s.0 < p.end) {
+                    if s > p.start {
+                        out.push(Piece {
+                            start: p.start,
+                            end: s,
+                            kind: p.kind,
+                            video: vec![],
+                            container: Container::None,
+                        });
+                    }
+                    out.push(Piece {
+                        start: s,
+                        end: e,
+                        kind: Kind::Data,
+                        video: vec![],
+                        container,
+                    });
+                    segments.next();
+                    at = e;
+                    p.start = e;
+                    p.video.clear();
+                    p.container = Container::None;
+                }
+                if p.start < p.end {
+                    out.push(p);
+                }
+            }
+            self.parts = out;
+            return;
+        }
+        self.parts = crate::n64::segments(x, order, multi, threads)
+            .into_iter()
+            .map(|(start, end)| Piece {
+                start,
+                end,
+                kind: Kind::Data,
+                video: vec![],
+                container: Container::N64(order),
+            })
+            .collect();
+        self.finalize(x, multi.into());
+    }
     fn add(&mut self, start: usize, n: usize, name: &str) {
         if n > 0 {
             self.parts.push(Piece {

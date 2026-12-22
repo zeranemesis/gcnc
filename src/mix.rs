@@ -21,6 +21,8 @@ pub struct Workspace {
     lz11: Option<Box<crate::lz11::Lz11Matcher>>,
     lz10: Option<Box<crate::lz10::Lz10Matcher>>,
     zlib: Option<Box<crate::zlib_repack::ZlibMatcher>>,
+    n64: Option<Box<crate::n64::N64Workspace>>,
+    slide: Option<Box<crate::mio0::SlideMatcher>>,
     dense: Option<Box<crate::model::GcNeuralModel>>,
 }
 
@@ -225,6 +227,29 @@ pub fn unpack_container(
                 patch,
             })
         }
+        Container::N64(order) => {
+            let n64 = ws
+                .n64
+                .get_or_insert_with(|| Box::new(crate::n64::N64Workspace::default()));
+            let (raw, patch) = crate::n64::unpack(n64, x, order)?;
+            if raw.len() > LIMIT || patch.len() > LIMIT {
+                return None;
+            }
+            Some(RecipeUnpacked {
+                codec: 5,
+                raw,
+                patch,
+            })
+        }
+        Container::Blz => {
+            let slide = ws.slide.get_or_insert_with(Box::default);
+            let (raw, patch) = crate::blz::unpack(slide, x)?;
+            (crate::blz::rebuild(slide, &raw, &patch).ok()? == x).then_some(RecipeUnpacked {
+                codec: 6,
+                raw,
+                patch,
+            })
+        }
         Container::None => None,
     }
 }
@@ -301,7 +326,7 @@ pub fn parse_recipe(mut data: &[u8]) -> Result<ParsedRecipe<'_>> {
         return Err("expected recipe record".into());
     }
     let codec = take(&mut data, 1)?[0];
-    if !matches!(codec, 1..=4) {
+    if !matches!(codec, 1..=6) {
         return Err("unknown recipe codec".into());
     }
     let raw_len = number(&mut data)?;
@@ -370,6 +395,13 @@ pub fn finish_recipe(
                 .get_or_insert_with(|| Box::new(crate::zlib_repack::ZlibMatcher::new()));
             crate::zlib_repack::reconstruct_from_patch_with(matcher, raw, &patch)?
         }
+        5 => {
+            let n64 = ws
+                .n64
+                .get_or_insert_with(|| Box::new(crate::n64::N64Workspace::default()));
+            crate::n64::rebuild(n64, raw, &patch, expected_len)?
+        }
+        6 => crate::blz::rebuild(ws.slide.get_or_insert_with(Box::default), raw, &patch)?,
         _ => return Err("unknown recipe codec".into()),
     };
     if rebuilt.len() != expected_len {

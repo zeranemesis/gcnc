@@ -1613,6 +1613,8 @@ fn ncm_enrich_containers(x: &[u8], map: &mut Map, ctr: bool, threads: usize) {
             if len <= (8 << 20) {
                 let detected = if slice.starts_with(b"Yaz0") {
                     Container::Yaz0
+                } else if crate::n64::is_slide_file(slice) {
+                    Container::N64(crate::n64::Order::Big)
                 } else if crate::lz11::looks_like_lz11(slice, len) {
                     Container::Lz11
                 } else if crate::lz10::looks_like_lz10(slice, len) {
@@ -1673,6 +1675,10 @@ fn ncm_enrich_containers(x: &[u8], map: &mut Map, ctr: bool, threads: usize) {
                     } else {
                         None
                     }
+                } else if matches!(b0, b'M' | b'Y') {
+                    let sub = &slice[i..(i + (4 << 20)).min(len)];
+                    crate::n64::slide_len(sub)
+                        .map(|n| (n, Container::N64(crate::n64::Order::Big)))
                 } else if b0 == b'C'
                     && slice[i + 1] == b'P'
                     && slice[i + 2] == b'R'
@@ -1812,15 +1818,22 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
             let mut rem = sz;
             let mut off = 0u64;
             let mut prev_k: Option<ChunkKey> = None;
+            let mut n64 = None;
             while rem > 0 {
                 let mut buf = vec![0u8; rem.min(win) as usize];
                 f.read_exact(&mut buf)?;
                 rem -= buf.len() as u64;
-                let map = if let Some(m) = &fm {
+                let mut map = if let Some(m) = &fm {
                     Map::scan_window(&buf, off, m, true)
                 } else {
                     Map::scan_layout_ncm(&buf, assets::Layout::Library)
                 };
+                if off == 0 {
+                    n64 = crate::n64::Order::detect(&buf);
+                }
+                if let Some(order) = n64 {
+                    map.split_n64(&buf, order, multi, threads);
+                }
                 off += buf.len() as u64;
                 let keys = format::parallel_map(map.parts.len(), threads, |i| {
                     let pt = &map.parts[i];
@@ -1896,6 +1909,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
         } else {
             None
         };
+        let mut n64 = None;
         let mut ctr = file_map.as_ref().is_some_and(|m| m.ctr);
         let mut remaining = size;
         let mut offset = 0u64;
@@ -1915,6 +1929,12 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
             } else {
                 Map::scan_layout_ncm(&x, multi.into())
             };
+            if offset == 0 {
+                n64 = crate::n64::Order::detect(&x);
+            }
+            if let Some(order) = n64 {
+                map.split_n64(&x, order, multi, threads);
+            }
             offset += x.len() as u64;
 
             // Automatic bijective detection of top-level & embedded Yaz0 / LZ11 / LZ10 / zlib streams!
@@ -2156,7 +2176,10 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                     for (v_idx, (orig_i, orig_key, rec, packed_patch, sub_pieces, _)) in
                         valid.into_iter().enumerate()
                     {
-                        if !accepted[v_idx] {
+                        let pt = &map.parts[orig_i];
+                        let orig_len = pt.end - pt.start;
+                        // The original bytes may also exist as a raw chunk committed just above.
+                        if !accepted[v_idx] || ids.contains_key(&(orig_key, orig_len)) {
                             continue;
                         }
                         let mut final_refs = Vec::with_capacity(plans[v_idx].len());
@@ -2185,8 +2208,6 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                             &packed_patch,
                             &final_refs,
                         );
-                        let pt = &map.parts[orig_i];
-                        let orig_len = pt.end - pt.start;
                         let packed = hash(&data);
                         let next = ids.len();
                         ids.insert((orig_key, orig_len), next);
@@ -3440,5 +3461,57 @@ mod shared_tests {
         let mut out_disc = Vec::new();
         restore(&mut fd, &mut out_disc, Some(0), None, 4).unwrap();
         assert_eq!(out_disc, disc);
+    }
+
+    #[test]
+    fn n64_cartridges_roundtrip_in_every_byte_order() {
+        use crate::n64::Order;
+        let (big, _) = crate::n64::tests::cartridge();
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        let mut images = Vec::new();
+        for order in [Order::Big, Order::Swap16, Order::Swap32] {
+            let mut x = big.clone();
+            order.swap(&mut x);
+            // A partial last word must survive too.
+            x.extend_from_slice(&[1, 2, 3]);
+            let path = dir.path().join(format!("{order:?}.z64"));
+            std::fs::write(&path, &x).unwrap();
+            paths.push(path.display().to_string());
+            images.push(x);
+        }
+        let mut one = Vec::new();
+        for n in [1, 3] {
+            for (i, image) in images.iter().enumerate().take(4 - n) {
+                let archive = dir.path().join(format!("{n}-{i}.gcnc")).display().to_string();
+                let mut args = vec!["gcnc".into(), "ncm".into(), archive.clone(), "2".into()];
+                args.extend_from_slice(&paths[i..i + n]);
+                run(&args).unwrap();
+                let mut f = File::open(&archive).unwrap();
+                let index = Index::load(&mut f).unwrap();
+                let mut recipes = 0;
+                for r in &index.records {
+                    f.seek(SeekFrom::Start(r.at)).unwrap();
+                    let mut head = [0; 2];
+                    if f.read_exact(&mut head).is_ok() && head == [9, 5] {
+                        recipes += 1;
+                    }
+                }
+                assert!(recipes > 0);
+                for (id, want) in images[i..i + n].iter().enumerate() {
+                    let mut out = Vec::new();
+                    restore(&mut f, &mut out, Some(id), None, 2).unwrap();
+                    assert!(out == *want);
+                }
+                let mut reader =
+                    crate::reader::Reader::open(File::open(&archive).unwrap(), 0).unwrap();
+                let mut part = vec![0; 999];
+                assert_eq!(reader.read_at(20_001, &mut part).unwrap(), 999);
+                assert_eq!(part, image[20_001..21_000]);
+                one.push(std::fs::metadata(&archive).unwrap().len());
+            }
+        }
+        // Byte order is almost free.
+        assert!(one[1] < one[0] + one[0] / 10 && one[2] < one[0] + one[0] / 10, "{one:?}");
     }
 }

@@ -1,6 +1,7 @@
 pub mod archive;
 mod asset_filter;
 mod assets;
+mod blz;
 mod coder;
 pub mod collection;
 mod dedup;
@@ -22,8 +23,10 @@ mod lz10;
 mod lz11;
 mod lz_hybrid;
 mod lzrange;
+mod mio0;
 mod mix;
 mod model;
+mod n64;
 pub mod ncm;
 pub mod ncm5;
 mod neural;

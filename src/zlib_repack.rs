@@ -123,6 +123,14 @@ impl<'a> BitReader<'a> {
         if self.bit_pos + nu > self.src.len() * 8 {
             return None;
         }
+        let at = self.bit_pos >> 3;
+        let shift = self.bit_pos & 7;
+        if let Some(w) = self.src.get(at..at + 4) {
+            // At most 13 bits are ever requested, so 32 bits always cover them.
+            let v = u32::from_le_bytes(w.try_into().unwrap()) >> shift;
+            self.bit_pos += nu;
+            return Some(v & ((1u32 << nu) - 1));
+        }
         let mut val = 0u32;
         for i in 0..nu {
             let bp = self.bit_pos + i;
@@ -459,20 +467,23 @@ fn encode_dist_sym(dist: u16) -> (usize, u32, u8) {
     (29, (dist - DIST_BASE[29]) as u32, DIST_EXTRA[29])
 }
 
-/// Parse and decompress a valid RFC 1950 `zlib` stream starting at `src[0]`.
-/// When `allow_trailing` is false (full file container), rejects >64 bytes of trailing data.
-/// When `allow_trailing` is true (embedded scanner), sets `consumed` to exact stream length and `tail` empty.
-pub fn parse_zlib(src: &[u8], allow_trailing: bool) -> Option<ZlibParsed> {
-    if src.len() < 12 || !is_zlib_header(src[0], src[1]) {
-        return None;
-    }
-    let cmf = src[0];
-    let flg = src[1];
-    let mut br = BitReader::new(src, 2);
-    let mut raw = Vec::with_capacity((src.len() * 2).min(1 << 20));
+/// Tokens and block structure of one raw RFC 1951 stream.
+struct Inflated {
+    raw: Vec<u8>,
+    blocks: Vec<BlockMeta>,
+    tokens: Vec<ZlibToken>,
+    end_pad_bits: u8,
+    end_pad_count: u8,
+    /// Offset of the first byte after the (byte-aligned) final block.
+    end: usize,
+}
+
+/// Decompress the raw DEFLATE stream at `src[start..]`, giving up past `max_raw` bytes.
+fn inflate(src: &[u8], start: usize, max_raw: usize) -> Option<Inflated> {
+    let mut br = BitReader::new(src, start);
+    let mut raw = Vec::with_capacity((src.len() * 2).min(1 << 20).min(max_raw));
     let mut blocks = Vec::new();
     let mut tokens = Vec::new();
-    let max_raw = 8usize << 20;
 
     loop {
         if blocks.len() >= 1024 {
@@ -594,7 +605,34 @@ pub fn parse_zlib(src: &[u8], allow_trailing: bool) -> Option<ZlibParsed> {
     }
 
     let (end_pad_bits, end_pad_count) = br.align_byte();
-    let adler_pos = br.bit_pos >> 3;
+    let end = br.bit_pos >> 3;
+    Some(Inflated {
+        raw,
+        blocks,
+        tokens,
+        end_pad_bits,
+        end_pad_count,
+        end,
+    })
+}
+
+/// Parse and decompress a valid RFC 1950 `zlib` stream starting at `src[0]`.
+/// When `allow_trailing` is false (full file container), rejects >64 bytes of trailing data.
+/// When `allow_trailing` is true (embedded scanner), sets `consumed` to exact stream length and `tail` empty.
+pub fn parse_zlib(src: &[u8], allow_trailing: bool) -> Option<ZlibParsed> {
+    if src.len() < 12 || !is_zlib_header(src[0], src[1]) {
+        return None;
+    }
+    let cmf = src[0];
+    let flg = src[1];
+    let Inflated {
+        raw,
+        blocks,
+        tokens,
+        end_pad_bits,
+        end_pad_count,
+        end: adler_pos,
+    } = inflate(src, 2, 8 << 20)?;
     if adler_pos + 4 > src.len() {
         return None;
     }
@@ -1159,6 +1197,648 @@ fn reconstruct_block_tokens(
     Ok(())
 }
 
+/// Match search effort of gzip / zlib levels 4..=9: `(good, max_lazy, nice, max_chain)`.
+const LEVELS: [(usize, usize, usize, usize); 6] = [
+    (4, 4, 16, 16),
+    (8, 16, 32, 32),
+    (8, 16, 128, 128),
+    (8, 32, 128, 256),
+    (32, 128, 258, 1024),
+    (32, 258, 258, 4096),
+];
+/// Farthest distance produced by gzip / zlib (window minus the minimum lookahead).
+const MAX_DIST: usize = WINDOW_SIZE - 262;
+/// Three-byte matches farther than this are dropped by gzip / zlib.
+const TOO_FAR: usize = 4096;
+
+/// Exact model of the lazy matcher shared by gzip 1.2.4 and zlib (`deflate_slow`), so streams
+/// made by either tool need no token patch at all.
+pub struct GzipMatcher {
+    head: Vec<i32>,
+    prev: Vec<i32>,
+    inserted: usize,
+    pending: Option<(usize, usize)>,
+}
+
+impl Default for GzipMatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GzipMatcher {
+    pub fn new() -> Self {
+        Self {
+            head: vec![-1i32; HASH_SIZE],
+            prev: vec![-1i32; WINDOW_SIZE],
+            inserted: 0,
+            pending: None,
+        }
+    }
+    fn reset(&mut self) {
+        self.head.fill(-1);
+        self.prev.fill(-1);
+        self.inserted = 0;
+        self.pending = None;
+    }
+    /// Index every position before `end`.
+    #[inline]
+    fn insert_until(&mut self, raw: &[u8], end: usize) {
+        while self.inserted < end {
+            let pos = self.inserted;
+            if pos + 3 <= raw.len() {
+                let h = ZlibMatcher::hash3(raw, pos);
+                self.prev[pos & WINDOW_MASK] = self.head[h];
+                self.head[h] = pos as i32;
+            }
+            self.inserted += 1;
+        }
+    }
+    /// `longest_match`: a match strictly longer than `prev_len`, else `(0, prev_len)`.
+    fn find(&mut self, raw: &[u8], pos: usize, prev_len: usize, level: u8) -> (usize, usize) {
+        self.insert_until(raw, pos);
+        let none = (0, prev_len);
+        if pos + 3 > raw.len() {
+            return none;
+        }
+        let (good, _, nice, mut chain) = LEVELS[usize::from(level) - 4];
+        let mut cand = self.head[ZlibMatcher::hash3(raw, pos)];
+        // Position 0 doubles as the end-of-chain marker in the original.
+        if cand <= 0 || pos - cand as usize > MAX_DIST {
+            return none;
+        }
+        if prev_len >= good {
+            chain >>= 2;
+        }
+        let max_len = (raw.len() - pos).min(258);
+        let nice = nice.min(max_len);
+        let limit = pos.saturating_sub(MAX_DIST) as i32;
+        let (mut best_dist, mut best_len) = none;
+        loop {
+            let c = cand as usize;
+            if best_len < max_len
+                && raw[c + best_len] == raw[pos + best_len]
+                && raw[c + best_len - 1] == raw[pos + best_len - 1]
+                && raw[c] == raw[pos]
+            {
+                let mut l = 0usize;
+                while l + 8 <= max_len {
+                    let a = u64::from_le_bytes(raw[c + l..c + l + 8].try_into().unwrap());
+                    let b = u64::from_le_bytes(raw[pos + l..pos + l + 8].try_into().unwrap());
+                    if a != b {
+                        l += ((a ^ b).trailing_zeros() >> 3) as usize;
+                        break;
+                    }
+                    l += 8;
+                }
+                while l < max_len && raw[c + l] == raw[pos + l] {
+                    l += 1;
+                }
+                if l > best_len {
+                    best_len = l;
+                    best_dist = pos - c;
+                    if l >= nice {
+                        break;
+                    }
+                }
+            }
+            cand = self.prev[c & WINDOW_MASK];
+            chain -= 1;
+            if cand <= limit || chain == 0 {
+                break;
+            }
+        }
+        if best_len < 3 || (best_len == 3 && best_dist > TOO_FAR) {
+            return none;
+        }
+        (best_dist, best_len)
+    }
+    /// Predict the token at `pos`.
+    fn predict(&mut self, raw: &[u8], pos: usize, level: u8) -> ZlibToken {
+        let (dist, len) = match self.pending.take() {
+            Some(m) => m,
+            None => self.find(raw, pos, 2, level),
+        };
+        if len < 3 {
+            return ZlibToken::Literal;
+        }
+        if len < LEVELS[usize::from(level) - 4].1 {
+            let next = self.find(raw, pos + 1, len, level);
+            if next.1 > len {
+                self.pending = Some(next);
+                return ZlibToken::Literal;
+            }
+        }
+        ZlibToken::Match(dist as u16, len as u16)
+    }
+}
+
+/// Code lengths chosen by gzip / zlib `build_tree` for the given frequencies.
+/// Returns the lengths and the largest used symbol.
+fn gzip_code_lengths(freqs: &[u32], max_length: usize) -> (Vec<u8>, usize) {
+    let elems = freqs.len();
+    let mut freq = freqs.to_vec();
+    freq.resize(2 * elems + 1, 0);
+    let mut depth = vec![0u32; 2 * elems + 1];
+    let mut dad = vec![0usize; 2 * elems + 1];
+    let mut len = vec![0u8; 2 * elems + 1];
+    let mut heap = vec![0usize]; // 1-based
+    let mut max_code = None;
+    for (n, &f) in freqs.iter().enumerate() {
+        if f != 0 {
+            heap.push(n);
+            max_code = Some(n);
+        }
+    }
+    // The format needs at least two codes, even unused ones.
+    while heap.len() < 3 {
+        let node = match max_code {
+            Some(m) if m >= 2 => 0,
+            m => {
+                let n = m.map_or(0, |m| m + 1);
+                max_code = Some(n);
+                n
+            }
+        };
+        heap.push(node);
+        freq[node] = 1;
+    }
+    let max_code = max_code.unwrap_or(0);
+
+    fn sift(heap: &mut [usize], freq: &[u32], depth: &[u32], mut k: usize) {
+        let smaller = |n: usize, m: usize| (freq[n], depth[n]) <= (freq[m], depth[m]);
+        let v = heap[k];
+        let mut j = k * 2;
+        while j < heap.len() {
+            if j + 1 < heap.len() && smaller(heap[j + 1], heap[j]) {
+                j += 1;
+            }
+            if smaller(v, heap[j]) {
+                break;
+            }
+            heap[k] = heap[j];
+            k = j;
+            j *= 2;
+        }
+        heap[k] = v;
+    }
+    for k in (1..=(heap.len() - 1) / 2).rev() {
+        sift(&mut heap, &freq, &depth, k);
+    }
+    // Nodes by decreasing frequency, the root last until reversed.
+    let mut order = Vec::with_capacity(2 * elems);
+    let mut node = elems;
+    loop {
+        let n = heap[1];
+        let last = heap.pop().unwrap();
+        heap[1] = last;
+        sift(&mut heap, &freq, &depth, 1);
+        let m = heap[1];
+        order.push(n);
+        order.push(m);
+        freq[node] = freq[n].saturating_add(freq[m]);
+        depth[node] = depth[n].max(depth[m]) + 1;
+        dad[n] = node;
+        dad[m] = node;
+        heap[1] = node;
+        node += 1;
+        sift(&mut heap, &freq, &depth, 1);
+        if heap.len() < 3 {
+            break;
+        }
+    }
+
+    // `gen_bitlen`: depth of every node, then move leaves up from the overflowing levels.
+    let mut count = [0usize; 16];
+    let mut overflow = 0i32;
+    for &n in order.iter().rev() {
+        let mut bits = usize::from(len[dad[n]]) + 1;
+        if bits > max_length {
+            bits = max_length;
+            overflow += 1;
+        }
+        len[n] = bits as u8;
+        if n < elems {
+            count[bits] += 1;
+        }
+    }
+    if overflow > 0 {
+        while overflow > 0 {
+            let mut bits = max_length - 1;
+            while count[bits] == 0 {
+                bits -= 1;
+            }
+            count[bits] -= 1;
+            count[bits + 1] += 2;
+            count[max_length] -= 1;
+            overflow -= 2;
+        }
+        let mut leaves = order.iter().filter(|&&n| n < elems);
+        for bits in (1..=max_length).rev() {
+            for _ in 0..count[bits] {
+                if let Some(&n) = leaves.next() {
+                    len[n] = bits as u8;
+                }
+            }
+        }
+    }
+    len.truncate(elems);
+    (len, max_code)
+}
+
+/// Run-length symbols of a code length table (`scan_tree` / `send_tree`): `(symbol, extra, bits)`.
+fn gzip_length_runs(lens: &[u8], out: &mut Vec<(u8, u8, u8)>) {
+    let mut prev = 0xFFu8;
+    let mut i = 0usize;
+    while i < lens.len() {
+        let cur = lens[i];
+        let max = match (cur, cur == prev) {
+            (0, _) => 138,
+            (_, true) => 6,
+            _ => 7,
+        };
+        let mut n = lens[i..].iter().take(max).take_while(|&&l| l == cur).count();
+        i += n;
+        let min = if cur == 0 || cur == prev { 3 } else { 4 };
+        if n < min {
+            out.extend(std::iter::repeat_n((cur, 0, 0), n));
+        } else if cur != 0 {
+            if cur != prev {
+                out.push((cur, 0, 0));
+                n -= 1;
+            }
+            out.push((16, (n - 3) as u8, 2));
+        } else if n <= 10 {
+            out.push((17, (n - 3) as u8, 3));
+        } else {
+            out.push((18, (n - 11) as u8, 7));
+        }
+        prev = cur;
+    }
+}
+
+/// Dynamic block header gzip / zlib writes for these tokens: `(bits, bit length)`.
+fn gzip_block_header(raw: &[u8], mut pos: usize, tokens: &[ZlibToken]) -> (Vec<u8>, usize) {
+    let mut ll = [0u32; 286];
+    let mut dl = [0u32; 30];
+    ll[256] = 1;
+    for &t in tokens {
+        match t {
+            ZlibToken::Literal => {
+                ll[usize::from(raw[pos])] += 1;
+                pos += 1;
+            }
+            ZlibToken::Match(dist, len) => {
+                ll[encode_len_sym(len).0] += 1;
+                dl[encode_dist_sym(dist).0] += 1;
+                pos += usize::from(len);
+            }
+        }
+    }
+    let (ll, lmax) = gzip_code_lengths(&ll, 15);
+    let (dl, dmax) = gzip_code_lengths(&dl, 15);
+    let mut runs = Vec::new();
+    gzip_length_runs(&ll[..=lmax], &mut runs);
+    gzip_length_runs(&dl[..=dmax], &mut runs);
+    let mut freq = [0u32; 19];
+    for r in &runs {
+        freq[usize::from(r.0)] += 1;
+    }
+    let (cl, _) = gzip_code_lengths(&freq, 7);
+    let count = (4..=19)
+        .rev()
+        .find(|&n| cl[CL_ORDER[n - 1]] != 0)
+        .unwrap_or(4);
+    let mut bw = BitWriter::new(128);
+    bw.write_bits(lmax as u32 - 256, 5);
+    bw.write_bits(dmax as u32, 5);
+    bw.write_bits(count as u32 - 4, 4);
+    for &sym in &CL_ORDER[..count] {
+        bw.write_bits(u32::from(cl[sym]), 3);
+    }
+    if let Ok(enc) = HuffEnc::from_lengths(&cl) {
+        for (sym, extra, bits) in runs {
+            // Every symbol was counted above, so it always has a code.
+            let _ = enc.encode(&mut bw, usize::from(sym));
+            bw.write_bits(u32::from(extra), bits);
+        }
+    }
+    let bits = bw.out.len() * 8 + usize::from(bw.nbits);
+    bw.flush_with_pad(0, 0);
+    (bw.out, bits)
+}
+
+/// One raw DEFLATE stream (no container header or checksum) and its token choices.
+pub struct RawDeflate(Inflated);
+
+impl RawDeflate {
+    pub fn raw(&self) -> &[u8] {
+        &self.0.raw
+    }
+    /// Offset of the first byte after the stream in the parsed slice.
+    pub fn end(&self) -> usize {
+        self.0.end
+    }
+}
+
+/// Parse the raw DEFLATE stream at `src[start..]`, which may have trailing data.
+pub fn parse_deflate(src: &[u8], start: usize, max_raw: usize) -> Option<RawDeflate> {
+    let x = inflate(src, start, max_raw)?;
+    (!x.raw.is_empty()).then_some(RawDeflate(x))
+}
+
+const TAG_KIND: u8 = 3;
+const TAG_HEADER: u8 = 4;
+const TAG_PAD: u8 = 8;
+
+/// Token overrides against the given level: `(tokens predicted right: varint, override)`.
+fn deflate_overrides(m: &mut GzipMatcher, x: &Inflated, level: u8, patch: &mut Vec<u8>) {
+    m.reset();
+    let mut tokens = x.tokens.iter();
+    let mut pos = 0usize;
+    let mut run = 0usize;
+    for blk in &x.blocks {
+        let end = match blk {
+            BlockMeta::Stored { raw_len, .. } => {
+                pos += usize::from(*raw_len);
+                m.pending = None;
+                continue;
+            }
+            BlockMeta::Fixed { raw_len, .. } | BlockMeta::Dynamic { raw_len, .. } => pos + raw_len,
+        };
+        while pos < end {
+            let Some(&actual) = tokens.next() else {
+                return;
+            };
+            if m.predict(&x.raw, pos, level) == actual {
+                run += 1;
+            } else {
+                m.pending = None;
+                put_varint(patch, run);
+                run = 0;
+                match actual {
+                    ZlibToken::Literal => patch.push(0),
+                    ZlibToken::Match(dist, len) => push_match_patch(patch, dist, len),
+                }
+            }
+            pos += match actual {
+                ZlibToken::Literal => 1,
+                ZlibToken::Match(_, len) => usize::from(len),
+            };
+        }
+    }
+}
+
+/// Patch of a raw stream: level, block count, one description per block, token overrides.
+/// `level` is tried first and updated to the best one, so that neighbours start from it.
+pub fn encode_deflate_patch(m: &mut GzipMatcher, s: &RawDeflate, level: &mut u8) -> Vec<u8> {
+    let x = &s.0;
+    let mut best = Vec::new();
+    deflate_overrides(m, x, *level, &mut best);
+    let first = *level;
+    for other in [9, 6, 8, 7, 5, 4] {
+        if best.is_empty() {
+            break;
+        }
+        if other == first {
+            continue;
+        }
+        let mut trial = Vec::new();
+        deflate_overrides(m, x, other, &mut trial);
+        if trial.len() < best.len() {
+            best = trial;
+            *level = other;
+        }
+    }
+
+    let mut patch = Vec::with_capacity(best.len() + 16);
+    patch.push(*level);
+    put_varint(&mut patch, x.blocks.len());
+    let mut pos = 0usize;
+    let mut tok = 0usize;
+    for (i, blk) in x.blocks.iter().enumerate() {
+        let last = i + 1 == x.blocks.len();
+        let raw_len = match blk {
+            BlockMeta::Stored { raw_len, .. } => usize::from(*raw_len),
+            BlockMeta::Fixed { raw_len, .. } | BlockMeta::Dynamic { raw_len, .. } => *raw_len,
+        };
+        let (mut kind, mut pad, mut header) = (0u8, 0u8, None);
+        if let BlockMeta::Stored { pad_bits, .. } = blk {
+            pad = *pad_bits;
+        } else {
+            let start = tok;
+            let mut p = pos;
+            while p < pos + raw_len {
+                p += match x.tokens[tok] {
+                    ZlibToken::Literal => 1,
+                    ZlibToken::Match(_, len) => usize::from(len),
+                };
+                tok += 1;
+            }
+            kind = 1;
+            if let BlockMeta::Dynamic {
+                hdr_bit_len,
+                hdr_bytes,
+                ..
+            } = blk
+            {
+                kind = 2;
+                let bits = usize::from(*hdr_bit_len);
+                let (bytes, n) = gzip_block_header(&x.raw, pos, &x.tokens[start..tok]);
+                if n != bits || bytes != *hdr_bytes {
+                    header = Some((bits, hdr_bytes));
+                }
+            }
+        }
+        let mut tag = kind;
+        if header.is_some() {
+            tag |= TAG_HEADER;
+        }
+        if pad != 0 {
+            tag |= TAG_PAD;
+        }
+        patch.push(tag);
+        if !last {
+            put_varint(&mut patch, raw_len);
+        }
+        if pad != 0 {
+            patch.push(pad);
+        }
+        if let Some((bits, bytes)) = header {
+            put_varint(&mut patch, bits);
+            patch.extend_from_slice(bytes);
+        }
+        pos += raw_len;
+    }
+    patch.push(x.end_pad_bits);
+    patch.extend_from_slice(&best);
+    patch
+}
+
+fn patch_byte(patch: &[u8], p: &mut usize) -> Result<u8, String> {
+    let b = *patch.get(*p).ok_or("truncated deflate patch")?;
+    *p += 1;
+    Ok(b)
+}
+
+/// Append the exact raw DEFLATE stream described by `raw` and `patch` to `out`.
+pub fn reconstruct_deflate(
+    m: &mut GzipMatcher,
+    raw: &[u8],
+    patch: &[u8],
+    out: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let mut p = 0usize;
+    let level = patch_byte(patch, &mut p)?;
+    if !(4..=9).contains(&level) {
+        return Err("bad deflate level".into());
+    }
+    let count = get_varint(patch, &mut p)?;
+    if count == 0 || count > 1024 {
+        return Err("bad deflate block count".into());
+    }
+    // (tag, raw length, padding bits, explicit header)
+    let mut blocks = Vec::with_capacity(count);
+    let mut left = raw.len();
+    for i in 0..count {
+        let tag = patch_byte(patch, &mut p)?;
+        let n = if i + 1 == count {
+            left
+        } else {
+            get_varint(patch, &mut p)?
+        };
+        left = left.checked_sub(n).ok_or("bad deflate block size")?;
+        let pad = if tag & TAG_PAD != 0 {
+            patch_byte(patch, &mut p)?
+        } else {
+            0
+        };
+        let mut header = None;
+        if tag & TAG_HEADER != 0 {
+            let bits = get_varint(patch, &mut p)?;
+            let end = p.saturating_add(bits.div_ceil(8));
+            header = Some((patch.get(p..end).ok_or("truncated deflate header")?, bits));
+            p = end;
+        }
+        blocks.push((tag & TAG_KIND, n, pad, header));
+    }
+    let end_pad = patch_byte(patch, &mut p)?;
+    let mut run = if p < patch.len() {
+        get_varint(patch, &mut p)?
+    } else {
+        usize::MAX
+    };
+
+    m.reset();
+    let mut bw = BitWriter {
+        out,
+        cur: 0,
+        nbits: 0,
+    };
+    let mut pos = 0usize;
+    let mut tokens = Vec::new();
+    for (i, (kind, n, pad, header)) in blocks.into_iter().enumerate() {
+        bw.write_bits(u32::from(i + 1 == count), 1);
+        bw.write_bits(u32::from(kind), 2);
+        let end = pos + n;
+        if kind == 0 {
+            let len = u16::try_from(n).map_err(|_| "bad stored block size")?;
+            let fill = (8 - bw.nbits) & 7;
+            bw.flush_with_pad(pad, fill);
+            bw.out.extend_from_slice(&len.to_le_bytes());
+            bw.out.extend_from_slice(&(!len).to_le_bytes());
+            bw.out.extend_from_slice(&raw[pos..end]);
+            pos = end;
+            m.pending = None;
+            continue;
+        }
+        tokens.clear();
+        let start = pos;
+        while pos < end {
+            let predicted = m.predict(raw, pos, level);
+            let token = if run > 0 {
+                run -= 1;
+                predicted
+            } else {
+                m.pending = None;
+                let token = match patch_byte(patch, &mut p)? {
+                    0 => ZlibToken::Literal,
+                    tag => {
+                        let len = match tag {
+                            255 => 257 + u16::from(patch_byte(patch, &mut p)?),
+                            _ => u16::from(tag) + 2,
+                        };
+                        let hi = patch_byte(patch, &mut p)?;
+                        let lo = patch_byte(patch, &mut p)?;
+                        if len > 258 || hi > 127 {
+                            return Err("bad deflate override".into());
+                        }
+                        ZlibToken::Match(u16::from_be_bytes([hi, lo]) + 1, len)
+                    }
+                };
+                run = if p < patch.len() {
+                    get_varint(patch, &mut p)?
+                } else {
+                    usize::MAX
+                };
+                token
+            };
+            pos += match token {
+                ZlibToken::Literal => 1,
+                ZlibToken::Match(_, len) => usize::from(len),
+            };
+            tokens.push(token);
+        }
+        if pos != end {
+            return Err("deflate match exceeds block".into());
+        }
+        let (ll, dl) = match kind {
+            1 => {
+                let (ll, dl) = fixed_lengths();
+                (ll.to_vec(), dl.to_vec())
+            }
+            2 => {
+                let predicted;
+                let (bytes, bits) = match header {
+                    Some(h) => h,
+                    None => {
+                        predicted = gzip_block_header(raw, start, &tokens);
+                        (&predicted.0[..], predicted.1)
+                    }
+                };
+                bw.write_bit_slice(bytes, bits);
+                parse_dynamic_lengths(&mut BitReader::new(bytes, 0))
+                    .ok_or("bad deflate block header")?
+            }
+            _ => return Err("bad deflate block type".into()),
+        };
+        let ll = HuffEnc::from_lengths(&ll)?;
+        let dl = HuffEnc::from_lengths(&dl)?;
+        let mut at = start;
+        for &t in &tokens {
+            match t {
+                ZlibToken::Literal => {
+                    ll.encode(&mut bw, usize::from(raw[at]))?;
+                    at += 1;
+                }
+                ZlibToken::Match(dist, len) => {
+                    let (sym, extra, bits) = encode_len_sym(len);
+                    ll.encode(&mut bw, sym)?;
+                    bw.write_bits(extra, bits);
+                    let (sym, extra, bits) = encode_dist_sym(dist);
+                    dl.encode(&mut bw, sym)?;
+                    bw.write_bits(extra, bits);
+                    at += usize::from(len);
+                }
+            }
+        }
+        ll.encode(&mut bw, 256)?;
+    }
+    let fill = (8 - bw.nbits) & 7;
+    bw.flush_with_pad(end_pad, fill);
+    Ok(bw.out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,5 +1913,121 @@ mod tests {
         let mut dec_m = ZlibMatcher::new();
         let rebuilt = reconstruct_from_patch_with(&mut dec_m, &parsed.raw, &patch).unwrap();
         assert_eq!(rebuilt, orig);
+    }
+
+    /// Text-like data with repeats at many distances.
+    fn sample(n: usize) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(n + 64);
+        let mut s = 1u32;
+        while raw.len() < n {
+            s = s.wrapping_mul(0x41C6_4E6D).wrapping_add(12345);
+            let back = (s >> 12) as usize % 5000 + 1;
+            if s >> 30 == 0 || raw.len() < back + 40 {
+                raw.extend_from_slice(&s.to_be_bytes()[..1 + (s >> 9 & 3) as usize]);
+            } else {
+                let at = raw.len() - back;
+                raw.extend_from_within(at..at + back.min(3 + (s >> 4) as usize % 30));
+            }
+        }
+        raw.truncate(n);
+        raw
+    }
+
+    /// Canonical stream of `level`: one predicted dynamic block and no override.
+    fn canonical(raw: &[u8], level: u8) -> Vec<u8> {
+        reconstruct_deflate(&mut GzipMatcher::new(), raw, &[level, 1, 2, 0], vec![]).unwrap()
+    }
+
+    #[test]
+    fn raw_deflate_matches_gzip_output() {
+        // `printf 'abcabcabcabcabcabc hello hello hello' | gzip -9n`, header and trailer removed:
+        // a fixed block, so tokens and bit layout are checked against the real tool.
+        let raw = b"abcabcabcabcabcabc hello hello hello";
+        let real = [
+            0x4b, 0x4c, 0x4a, 0x4e, 0x44, 0x45, 0x0a, 0x19, 0xa9, 0x39, 0x39, 0xf9, 0xc8, 0x24, 0,
+        ];
+        let s = parse_deflate(&real, 0, 1 << 20).unwrap();
+        assert_eq!((s.raw(), s.end()), (&raw[..], real.len()));
+        let mut m = GzipMatcher::new();
+        let patch = encode_deflate_patch(&mut m, &s, &mut 9);
+        assert_eq!(patch, [9, 1, 1, 0]);
+        assert_eq!(reconstruct_deflate(&mut m, raw, &patch, vec![]).unwrap(), real);
+    }
+
+    #[test]
+    fn raw_deflate_roundtrip_all_levels_and_foreign_streams() {
+        let raw = sample(60_000);
+        let mut m = GzipMatcher::new();
+        for made in 4..=9 {
+            let mut stream = canonical(&raw, made);
+            let n = stream.len();
+            stream.extend_from_slice(b"tail");
+            let s = parse_deflate(&stream, 0, raw.len()).unwrap();
+            assert_eq!((s.raw(), s.end()), (&raw[..], n));
+            let mut level = 9;
+            let patch = encode_deflate_patch(&mut m, &s, &mut level);
+            assert_eq!((patch.len(), &patch[1..]), (4, &[1, 2, 0][..]));
+            assert_eq!(
+                reconstruct_deflate(&mut m, &raw, &patch, vec![1]).unwrap(),
+                [&[1], &stream[..n]].concat()
+            );
+        }
+        // Another matcher and a fixed block: overrides must rebuild it exactly.
+        let mut x = parse_deflate(&canonical(&raw, 9), 0, raw.len()).unwrap().0;
+        x.tokens.clear();
+        x.blocks = vec![BlockMeta::Fixed {
+            bfinal: true,
+            raw_len: raw.len(),
+        }];
+        let mut greedy = ZlibMatcher::new();
+        let mut pos = 0;
+        while pos < raw.len() {
+            let t = greedy.predict_token(&raw, pos, raw.len(), false);
+            let len = match t {
+                ZlibToken::Literal => 1,
+                ZlibToken::Match(_, len) => usize::from(len),
+            };
+            for p in pos..pos + len {
+                greedy.insert(&raw, p);
+            }
+            pos += len;
+            x.tokens.push(t);
+        }
+        let tokens = x.tokens.clone();
+        let patch = encode_deflate_patch(&mut m, &RawDeflate(x), &mut 9);
+        assert!(patch.len() > 4);
+        let stream = reconstruct_deflate(&mut m, &raw, &patch, vec![]).unwrap();
+        let back = parse_deflate(&stream, 0, raw.len()).unwrap();
+        assert_eq!((back.raw(), &back.0.tokens), (&raw[..], &tokens));
+    }
+
+    #[test]
+    fn raw_deflate_rejects_truncated_and_corrupted_input() {
+        let raw = sample(6000);
+        let stream = canonical(&raw, 9);
+        let mut m = GzipMatcher::new();
+        assert!(parse_deflate(&stream, 0, raw.len() - 1).is_none());
+        for cut in (0..stream.len()).step_by(11) {
+            assert!(parse_deflate(&stream[..cut], 0, 1 << 20).is_none());
+        }
+        let mut s = 7u32;
+        for _ in 0..400 {
+            s = s.wrapping_mul(0x41C6_4E6D).wrapping_add(12345);
+            let mut bad = stream.clone();
+            let at = (s >> 8) as usize % bad.len();
+            bad[at] ^= 1 << (s >> 29);
+            if let Some(p) = parse_deflate(&bad, 0, 1 << 20) {
+                let patch = encode_deflate_patch(&mut m, &p, &mut 9);
+                if let Ok(back) = reconstruct_deflate(&mut m, p.raw(), &patch, vec![]) {
+                    assert_eq!(back, bad[..p.end()]);
+                }
+            }
+            // Corrupted patches must fail or rebuild something else, never panic.
+            let junk: Vec<u8> = [4 + (s >> 24 & 7) as u8, 1 + (s >> 22 & 3) as u8]
+                .into_iter()
+                .chain((0..s >> 27).map(|i| (s >> (i % 24)) as u8 ^ i as u8))
+                .collect();
+            let _ = reconstruct_deflate(&mut m, &raw, &junk, vec![]);
+        }
     }
 }
