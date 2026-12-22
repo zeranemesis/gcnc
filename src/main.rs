@@ -26,6 +26,7 @@ fn print_usage() {
     eprintln!("  gcnc compress|play <input> <output.gcnc> [chunk_kb] [threads] [frame_MiB]");
     eprintln!("  gcnc decompress <input.gcnc> <output> [threads]");
     eprintln!("  gcnc read <input.gcnc> <output> <offset> <length> [threads] [game_id]");
+    eprintln!("  gcnc folder <games folder> <archives folder> [threads]  (groups similar games, resumable)");
     eprintln!("  gcnc groups <game1> <game2> ...");
     eprintln!("  gcnc protect-strong <archive> <output.gcr>");
     eprintln!("  gcnc protect <archive> <output.gcr>");
@@ -122,6 +123,7 @@ fn main() {
             | "decompress"
             | "read"
             | "groups"
+            | "folder"
             | "protect-strong"
             | "protect"
             | "repair"
@@ -151,6 +153,12 @@ fn main() {
     }
 
     match args[1].as_str() {
+        "folder" => {
+            if let Err(e) = gcnc_core::grouping::folder(&args[2..]) {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
+        }
         "groups" => {
             if let Err(e) = gcnc_core::grouping::groups(&args[2..]) {
                 eprintln!("Error: {e}");
