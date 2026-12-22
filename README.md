@@ -1,9 +1,20 @@
-# GCNC 0.23.0
+# GCNC 0.24.0
 
 See [Guide français](docs/GUIDE-FR.md) and [local measurements](docs/RESULTATS.html).
 Cross-platform deterministic pure-integer neural compressor targeting Windows (`x64`, `x86`, `arm64`),
 Linux, macOS, Android (API 26+, 16 KiB page-aligned `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`),
 iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
+
+## Neural engine v5 (`GC13` / `ncm`) in 0.24
+
+- **NCM v5 (`src/ncm5.rs`)**: online-learned pure-integer logistic mixing, no LZ77 and no embedded weights. One generic coder
+  serves encoding and decoding, with scalar and AVX2 paths tested bit-identical (the NEON path is written but not run yet). Records 21 (standalone) and 22 (with a base).
+- **ADPCM sound**: IMA blocks follow the decoder step and an online linear prediction, DSP blocks their frame scale.
+- **Cartridge streams**: N64 `MIO0`/`Yay0`/`Yaz0`/gzip/zlib/headerless DEFLATE, DS and GBA `LZ10`/`LZ11`, DS `BLZ` programs,
+  all rebuilt byte for byte (`src/n64.rs`, `src/mio0.rs`, `src/blz.rs`).
+- **`.zip` inputs** are opened in place. The archive holds the inner game, not the zip wrapper.
+- **`gcnc folder <games> <archives> [threads]`** packs a whole folder, groups similar games and resumes. Sources are only read.
+- 0.24 reads every earlier format. **0.23 cannot read `GC13`.** See the [release notes](docs/RELEASE-NOTES-0.24.0.md).
 
 ## 100% Pure-Integer Neural Engine (`GC12` / `ncm`) in 0.23
 
