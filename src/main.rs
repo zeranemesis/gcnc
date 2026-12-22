@@ -16,7 +16,7 @@ fn print_usage() {
     );
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  gcnc <game1> [game2 ...]                               (1-click automatic 100% pure-neural GC12 -> <game1>.gcnc)");
+    eprintln!("  gcnc <game1> [game2 ...]                               (1-click automatic 100% pure-neural GC13 -> <game1>.gcnc)");
     eprintln!("  gcnc auto|compact|hybrid|cuda <input> <output.gcnc> [threads]");
     eprintln!("  gcnc ncm <output.gcnc> <threads> <game1> [game2 ...]   (100% pure-integer NCM + automatic Yaz0/LZ11/LZ10/zlib/LFG extraction)");
     eprintln!("  gcnc best|smart|portable|neural|expert|archive|vision|motion|motion2|motion3|assets|shared <output.gcnc> <threads> <game1> [game2 ...]");
@@ -94,7 +94,7 @@ fn main() {
         print_usage();
         process::exit(1);
     }
-    // 1-click / drag-and-drop automatic mode: `gcnc <game1> [game2 ...]` -> `<game1>.gcnc` in 100% pure-neural GC12!
+    // 1-click / drag-and-drop automatic mode: `gcnc <game1> [game2 ...]` -> `<game1>.gcnc` in 100% pure-neural GC13!
     let known_cmd = matches!(
         args[1].as_str(),
         "auto"

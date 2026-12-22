@@ -16,6 +16,7 @@ pub struct Workspace {
     lz: crate::lz_hybrid::LzWorkspace,
     lzrange: Option<Box<crate::lzrange::LzRangeWorkspace>>,
     ncm: Option<Box<crate::ncm::NcmWorkspace>>,
+    ncm5: Option<Box<crate::ncm5::Ncm5Workspace>>,
     yaz0: Option<Box<crate::gc_yaz0::NintendoYaz0Matcher>>,
     lz11: Option<Box<crate::lz11::Lz11Matcher>>,
     lz10: Option<Box<crate::lz10::Lz10Matcher>>,
@@ -247,9 +248,9 @@ pub fn compress_recipe_patch(ws: &mut Workspace, patch: &[u8]) -> Vec<u8> {
     best
 }
 
-/// Compress a recipe patch using 100% pure-integer NCM (Record 19 / Record 3 / Record 0).
-pub fn compress_recipe_patch_ncm(ws: &mut crate::ncm::NcmWorkspace, patch: &[u8]) -> Vec<u8> {
-    crate::ncm::encode_record(ws, patch, false)
+/// Compress a recipe patch using 100% pure-integer NCM (Record 21 / Record 3 / Record 0).
+pub fn compress_recipe_patch_ncm(ws: &mut crate::ncm5::Ncm5Workspace, patch: &[u8]) -> Vec<u8> {
+    crate::ncm5::encode_record(ws, patch, false)
 }
 
 /// Assemble Record 9 bytes from an already-compressed patch and final committed `refs`.
@@ -554,6 +555,10 @@ fn number(p: &mut &[u8]) -> Result<usize> {
     Ok(u32::from_le_bytes(take(p, 4)?.try_into().unwrap()) as usize)
 }
 pub fn decode_ncm_base(ws: &mut Workspace, data: &[u8], base: &[u8], n: usize) -> Result<Vec<u8>> {
+    if data.first() == Some(&22) {
+        let ncm = ws.ncm5.get_or_insert_with(Default::default);
+        return crate::ncm5::decode_base_record(ncm, data, base, n);
+    }
     let ncm = ws
         .ncm
         .get_or_insert_with(|| Box::new(crate::ncm::NcmWorkspace::new()));
@@ -562,6 +567,10 @@ pub fn decode_ncm_base(ws: &mut Workspace, data: &[u8], base: &[u8], n: usize) -
 
 fn plain(ws: &mut Workspace, mut data: &[u8], n: usize) -> Result<Vec<u8>> {
     match take(&mut data, 1)?[0] {
+        21 => {
+            let ncm = ws.ncm5.get_or_insert_with(Default::default);
+            crate::ncm5::decode_record(ncm, data, n)
+        }
         19 => {
             let ncm = ws
                 .ncm

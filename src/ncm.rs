@@ -1664,8 +1664,9 @@ pub fn encode_base_record(
     Some(out)
 }
 
+/// Base of a Record 20 (v4) or 22 (v5): both store it right after the kind byte.
 pub fn parse_base_ref(data: &[u8], rec_id: usize) -> Result<usize, String> {
-    if data.len() < 10 || data[0] != 20 {
+    if data.len() < 7 || !matches!(data[0], 20 | 22) {
         return Err("invalid NCM base record".into());
     }
     let rid = u32::from_le_bytes(data[1..5].try_into().unwrap()) as usize;

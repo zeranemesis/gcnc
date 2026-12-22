@@ -79,7 +79,7 @@ def main() -> None:
         assert sha256(restored) == sha256(big_3ds)
         print("[cross_arch] Streamed 9 MiB GCA3 x86(1t) == x64(8t) bit-exact determinism PASSED!")
 
-        # 3. Cross-architecture determinism for 100% pure-neural GC12 (`ncm`)
+        # 3. Cross-architecture determinism for 100% pure-neural GC13 (`ncm`)
         g1 = root / "ncm_jpn.bin"
         g2 = root / "ncm_eur.bin"
         raw1 = bytes(((i * 37 ^ (i >> 5)) & 0x7F) if (i & 3) else ((i >> 2) & 0x1F) for i in range(200_000))
@@ -92,11 +92,11 @@ def main() -> None:
         ncm_x64 = root / "ncm_x64.gcnc"
         run([str(x86), "ncm", str(ncm_x86), "1", str(g1), str(g2)])
         run([str(x64), "ncm", str(ncm_x64), "8", str(g1), str(g2)])
-        assert ncm_x86.read_bytes()[:4] == b"GC12"
-        assert sha256(ncm_x86) == sha256(ncm_x64), "GC12 x86(1t) != x64(8t) mismatch!"
+        assert ncm_x86.read_bytes()[:4] == b"GC13"
+        assert sha256(ncm_x86) == sha256(ncm_x64), "GC13 x86(1t) != x64(8t) mismatch!"
         run([str(x64), "verify", str(ncm_x86), sha256(ncm_x86)])
         run([str(x86), "verify", str(ncm_x64), sha256(ncm_x64)])
-        print("[cross_arch] 100% Pure-Neural GC12 x86(1t) == x64(8t) bit-exact determinism PASSED!")
+        print("[cross_arch] 100% Pure-Neural GC13 x86(1t) == x64(8t) bit-exact determinism PASSED!")
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ mod lzrange;
 mod mix;
 mod model;
 pub mod ncm;
+pub mod ncm5;
 mod neural;
 mod pcm;
 mod positions;

@@ -14,6 +14,7 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const V13: &[u8; 4] = b"GC13";
 const V12: &[u8; 4] = b"GC12";
 const V11: &[u8; 4] = b"GC11";
 const V10: &[u8; 4] = b"GC10";
@@ -64,7 +65,7 @@ fn batches<T>(
 // GCA3 and GCA4 bind their format identifier to the directory checksum. A
 // damaged version byte cannot silently switch an archive to an older decoder.
 fn directory_hash(dir: &[u8], magic: &[u8; 4]) -> [u8; 32] {
-    if magic == V12 {
+    if magic == V12 || magic == V13 {
         return Sha256::new()
             .chain_update(magic)
             .chain_update(dir)
@@ -1185,7 +1186,8 @@ impl Index {
         f.rewind()?;
         let mut magic = [0; 4];
         f.read_exact(&mut magic)?;
-        if &magic != V12
+        if &magic != V13
+            && &magic != V12
             && &magic != V11
             && &magic != V10
             && &magic != V9
@@ -1198,7 +1200,7 @@ impl Index {
             && &magic != AUTO
             && &magic != MAGIC
         {
-            return Err("expected GCA1..GCA9, GC10, GC11 or GC12".into());
+            return Err("expected GCA1..GCA9, or GC10..GC13".into());
         }
         let end = f.seek(SeekFrom::End(-40))?;
         let mut footer = [0; 40];
@@ -1338,7 +1340,7 @@ impl Index {
                 let mut data = vec![0; r.size];
                 f.read_exact(&mut data)?;
                 cursor = r.at + r.size as u64;
-                if data.first() == Some(&20) {
+                if matches!(data.first(), Some(20 | 22)) {
                     let rid = crate::ncm::parse_base_ref(&data, rec_id)?;
                     if self.records[rid].n > (2 << 20) || r.n > (2 << 20) {
                         return Err("oversized NCM base reference".into());
@@ -1424,7 +1426,7 @@ impl Index {
                 let (_, r, ref d) = unique_need[i];
                 std::cmp::Reverse(match d[0] {
                     5 => r.n * 16,
-                    19 | 20 => r.n * 6,
+                    19..=22 => r.n * 6,
                     8 | 9 => r.n * 2,
                     0 | 3 | 7 => 0,
                     10 => r.size.saturating_mul(2),
@@ -1445,7 +1447,7 @@ impl Index {
                     }
                     let raw = if let Some(ready) = batch_refs_ref.get(&rec_id) {
                         ready.clone()
-                    } else if bytes[0] == 20 {
+                    } else if matches!(bytes[0], 20 | 22) {
                         let rid = crate::ncm::parse_base_ref(bytes, rec_id)?;
                         let base = batch_refs_ref
                             .get(&rid)
@@ -1539,7 +1541,8 @@ pub fn detect(f: &mut File) -> Result<bool> {
         || &b == V9
         || &b == V10
         || &b == V11
-        || &b == V12)
+        || &b == V12
+        || &b == V13)
 }
 pub fn restore(
     f: &mut File,
@@ -1571,7 +1574,7 @@ fn json_escape(s: &str) -> String {
     out.push('"');
     out
 }
-/// Automatically enrich `map.parts` for 100% pure-neural `GC12`:
+/// Automatically enrich `map.parts` for 100% pure-neural `GC13`:
 /// 1. Detect top-level `Yaz0`, `LZ11/CPRS`, `LZ10` (e.g. NDS `.carc`), and `zlib` files.
 /// 2. Scan large non-container data slices in parallel to isolate embedded `Yaz0`, `CPRS+LZ11`,
 ///    and RFC 1950 `zlib` streams (validated by exact Adler-32!) inside ANY PC/console archive.
@@ -1739,9 +1742,9 @@ fn ncm_enrich_containers(x: &[u8], map: &mut Map, ctr: bool, threads: usize) {
     map.parts = split_lists.into_iter().flatten().collect();
 }
 
-/// 100% Pure-Integer Neural Context Mixing (`GC12`):
+/// 100% Pure-Integer Neural Context Mixing (`GC13`):
 /// Automatic bijective extraction of embedded compressed streams (`Yaz0`, `LZ11/CPRS`, `LZ10`, `zlib/DEFLATE`)
-/// + GameCube `LFG` (`Record 7`) + global deduplication + 100% pure-neural `NCM` (`Record 19` / `Record 20`).
+/// + GameCube `LFG` (`Record 7`) + global deduplication + 100% pure-neural `NCM` (`Record 21` / `Record 22`).
 /// Zero LZ77, zero static weight tables, 100% bit-exact SIMD AVX2/NEON/WASM/scalar.
 #[cfg(target_os = "android")]
 pub(crate) fn pack_ncm_file(dst: &mut File, name: String, src: File, threads: usize) -> Result<()> {
@@ -1861,7 +1864,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
     let mut base_pool_bytes = 0usize;
 
     let mut dst = std::io::BufWriter::with_capacity(256 * 1024, dst);
-    dst.write_all(V12)?;
+    dst.write_all(V13)?;
     put(&mut games, inputs.len())?;
 
     for (name, mut src) in inputs {
@@ -1917,7 +1920,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
 
             // Pass A: Automatic bijective unpacking of Yaz0 / LZ11 / LZ10 / zlib containers!
             // Unpacked raw payloads & sparse token patches are compressed 100% by pure-neural NCM
-            // (Record 19) with global cross-asset deduplication and exact net-size gating (zero bloat!).
+            // (Record 21) with global cross-asset deduplication and exact net-size gating (zero bloat!).
             let mut cont_seen: HashMap<ChunkKey, ()> = HashMap::new();
             let mut cont_jobs: Vec<(usize, [u8; 32])> = Vec::new();
             for (i, (pt, &key)) in map.parts.iter().zip(&keys).enumerate() {
@@ -1932,7 +1935,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                 let unpacked = format::parallel_map_with_state(
                     cont_jobs.len(),
                     threads,
-                    || (mix::Workspace::default(), crate::ncm::NcmWorkspace::new()),
+                    || (mix::Workspace::default(), crate::ncm5::Ncm5Workspace::new()),
                     |(mws, nws), j| {
                         let (i, orig_key) = cont_jobs[j];
                         let pt = &map.parts[i];
@@ -2020,23 +2023,23 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                         plans.push(refs);
                     }
 
-                    // Compress all candidate new raw sub-chunks in parallel with 100% pure-neural NCM (Record 19).
-                    // Strictly Record 19/3/0 (never Record 20) to guarantee 1-hop DAG for Record 9 recipes!
+                    // Compress all candidate new raw sub-chunks in parallel with 100% pure-neural NCM (Record 21).
+                    // Strictly Record 21/3/0 (never Record 22) to guarantee 1-hop DAG for Record 9 recipes!
                     let mut compressed_new: Vec<([u8; 32], Vec<u8>, [u64; 8])> =
                         Vec::with_capacity(new_raws.len());
                     for rbatch in batches(&new_raws, small_mem, false, |&(_, _, _, slen)| slen) {
                         let rres = format::parallel_map_with_state(
                             rbatch.len(),
                             threads,
-                            crate::ncm::NcmWorkspace::new,
+                            crate::ncm5::Ncm5Workspace::new,
                             |ws, j| {
                                 let (v_idx, sp_idx, _, _) = rbatch[j];
                                 let raw = &valid[v_idx].2.raw;
                                 let sp = &valid[v_idx].4[sp_idx];
                                 let sl = &raw[sp.start..sp.end];
-                                let data = crate::ncm::encode_record(ws, sl, ctr);
+                                let data = crate::ncm5::encode_record(ws, sl, ctr);
                                 let sf =
-                                    if data[0] == 19 && sl.len() >= 1024 && sl.len() <= (2 << 20) {
+                                    if data[0] == 21 && sl.len() >= 1024 && sl.len() <= (2 << 20) {
                                         crate::ncm::super_features(sl)
                                     } else {
                                         [0; 8]
@@ -2103,7 +2106,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                         ids.insert((sk, slen), next);
                         committed_new_id[ni] = Some(next as u32);
                         match data[0] {
-                            19 => stats[0] += 1,
+                            21 => stats[0] += 1,
                             3 => stats[4] += 1,
                             _ => stats[5] += 1,
                         }
@@ -2113,8 +2116,8 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                         records.extend(sk);
                         dst.write_all(&data)?;
 
-                        // Also register unpacked Record 19 raw chunks in similarity base pool!
-                        if data[0] == 19
+                        // Also register unpacked Record 21 raw chunks in similarity base pool!
+                        if data[0] == 21
                             && sf != [0; 8]
                             && slen <= (2 << 20)
                             && slen <= base_pool_cap / 2
@@ -2312,7 +2315,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
             }
 
             // Saturate all worker threads per batch while keeping batches small enough that
-            // earlier blocks populate `sim_tables` & `base_pool` for intra-game Record 20!
+            // earlier blocks populate `sim_tables` & `base_pool` for intra-game Record 22!
             let mut j_slice = jobs.as_slice();
             let batch_budget = if small_mem {
                 2 << 20
@@ -2391,7 +2394,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                     format::parallel_map_with_state(
                         wave_indices.len(),
                         threads,
-                        || (crate::ncm::NcmWorkspace::new(), mix::Workspace::default()),
+                        || (crate::ncm5::Ncm5Workspace::new(), mix::Workspace::default()),
                         |(ws, mws), wi| {
                             let j = wave_indices[wi];
                             let (i, _, _) = batch[j];
@@ -2414,25 +2417,25 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                             }
                             if let Some((base_id, hits)) = wave_bases[wi] {
                                 if let Some(base) = bp_ref.get(&base_id) {
-                                    if let Some(rec20) = crate::ncm::encode_base_record(
+                                    if let Some(based) = crate::ncm5::encode_base_record(
                                         ws, slice, base, base_id, ctr,
                                     ) {
-                                        if rec20.len() * 100 < slice.len() * 82
-                                            || (hits >= 3 && rec20.len() * 100 < slice.len() * 90)
+                                        if based.len() * 100 < slice.len() * 82
+                                            || (hits >= 3 && based.len() * 100 < slice.len() * 90)
                                         {
-                                            return (hash(&rec20), rec20);
+                                            return (hash(&based), based);
                                         }
-                                        let rec19 = crate::ncm::encode_record(ws, slice, ctr);
-                                        let win = if rec20.len() < rec19.len() {
-                                            rec20
+                                        let alone = crate::ncm5::encode_record(ws, slice, ctr);
+                                        let win = if based.len() < alone.len() {
+                                            based
                                         } else {
-                                            rec19
+                                            alone
                                         };
                                         return (hash(&win), win);
                                     }
                                 }
                             }
-                            let rec = crate::ncm::encode_record(ws, slice, ctr);
+                            let rec = crate::ncm5::encode_record(ws, slice, ctr);
                             (hash(&rec), rec)
                         },
                     )
@@ -2455,7 +2458,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                     let pt = &map.parts[i];
                     let len = pt.end - pt.start;
                     let sf = sfs[j];
-                    if res.1[0] == 19
+                    if res.1[0] == 21
                         && sf != [0; 8]
                         && len <= (2 << 20)
                         && len <= base_pool_cap / 2
@@ -2506,8 +2509,8 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                     let pt = &map.parts[i];
                     let len = pt.end - pt.start;
                     match data[0] {
-                        19 => stats[0] += 1,
-                        20 => stats[1] += 1,
+                        21 => stats[0] += 1,
+                        22 => stats[1] += 1,
                         7 => stats[2] += 1,
                         9 => stats[3] += 1,
                         3 => stats[4] += 1,
@@ -2519,10 +2522,10 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                     records.extend(key);
                     dst.write_all(&data)?;
 
-                    // Register standalone Record 19 blocks from Wave 2 into similarity base pool.
+                    // Register standalone Record 21 blocks from Wave 2 into similarity base pool.
                     let sf = sfs[j];
                     if (j & 1) == 1
-                        && data[0] == 19
+                        && data[0] == 21
                         && sf != [0; 8]
                         && len <= (2 << 20)
                         && len <= base_pool_cap / 2
@@ -2555,7 +2558,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
         }
         games[mark..mark + 4].copy_from_slice(&u32::try_from(count)?.to_le_bytes());
         println!(
-            "{name} shared {shared_bytes} bytes, NCM19/NCM20_base/lfg7/recipe9/uniform/stored {stats:?}"
+            "{name} shared {shared_bytes} bytes, NCM21/NCM22_base/lfg7/recipe9/uniform/stored {stats:?}"
         );
     }
 
@@ -2566,7 +2569,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
     }
     dst.write_all(&games)?;
     dst.write_all(&(games.len() as u64).to_le_bytes())?;
-    dst.write_all(&directory_hash(&games, V12))?;
+    dst.write_all(&directory_hash(&games, V13))?;
     dst.flush()?;
     let dst = dst.into_inner().map_err(|e| e.into_error())?;
     drop(ids);
@@ -2635,7 +2638,7 @@ pub fn run(args: &[String]) -> Result<()> {
         let out_size = tmp.as_file().metadata()?.len();
         tmp.persist_noclobber(path).map_err(|e| e.error)?;
         println!(
-            "wrote {} ({out_size} bytes) in {:.2}s [100% pure-neural GC12]",
+            "wrote {} ({out_size} bytes) in {:.2}s [100% pure-neural GC13]",
             path.display(),
             t.elapsed().as_secs_f64()
         );
@@ -3325,7 +3328,7 @@ mod shared_tests {
             })
             .collect();
         let mut g2 = g1.clone();
-        // Regional edit in second half so first half dedups and second half hits Record 20 base!
+        // Regional edit in second half so first half dedups and second half hits Record 22 base!
         for i in (65_536..g2.len()).step_by(211) {
             g2[i] ^= 0x33;
         }
@@ -3352,9 +3355,9 @@ mod shared_tests {
         let b4 = std::fs::read(&a4).unwrap();
         assert_eq!(
             b1, b4,
-            "GC12 archive must be bit-identical across thread counts"
+            "GC13 archive must be bit-identical across thread counts"
         );
-        assert_eq!(&b1[..4], V12);
+        assert_eq!(&b1[..4], V13);
 
         // 2. Full restore + random Reader::read_at on both games
         let mut f = File::open(&a1).unwrap();
@@ -3378,7 +3381,7 @@ mod shared_tests {
         std::fs::write(&bad, &corrupted).unwrap();
         assert!(crate::integrity::verify(&bad.display().to_string(), None).is_err());
 
-        // 4. Automatic embedded container extraction (Yaz0 + LFG) inside GC12 pure-neural!
+        // 4. Automatic embedded container extraction (Yaz0 + LFG) inside GC13 pure-neural!
         let mut raw_asset = Vec::with_capacity(65_536);
         for i in 0..1024u32 {
             raw_asset.extend_from_slice(b"YAZ0_LEVEL_GEOM_VERTEX_HEADER___");
@@ -3422,7 +3425,7 @@ mod shared_tests {
         let arc_sz = std::fs::metadata(&a_disc).unwrap().len() as usize;
         assert!(
             arc_sz * 5 < disc.len(),
-            "expected >5:1 pure-neural GC12 with automatic Yaz0+LFG extraction, got {} -> {}",
+            "expected >5:1 pure-neural GC13 with automatic Yaz0+LFG extraction, got {} -> {}",
             disc.len(),
             arc_sz
         );

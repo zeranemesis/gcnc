@@ -88,7 +88,7 @@ fn cached_block(
 ) -> R<Vec<u8>> {
     let r = &idx.records[j];
     let data = read_raw_record(f, idx, j)?;
-    let x = if data.first() == Some(&20) {
+    let x = if matches!(data.first(), Some(20 | 22)) {
         let rid = crate::ncm::parse_base_ref(&data, j)?;
         let rr = &idx.records[rid];
         if rr.n > (2 << 20) || r.n > (2 << 20) {
@@ -98,7 +98,7 @@ fn cached_block(
             mix::decode_ncm_base(ws, &data, raw, r.n)?
         } else {
             let packed = read_raw_record(f, idx, rid)?;
-            if matches!(packed.first(), Some(9 | 12 | 15 | 16 | 20)) {
+            if matches!(packed.first(), Some(9 | 12 | 15 | 16 | 20 | 22)) {
                 return Err("nested NCM base not allowed".into());
             }
             let raw = mix::decode(ws, &packed, rr.n)?;
@@ -266,7 +266,8 @@ impl Drop for Worker {
 #[cfg(any(windows, unix))]
 fn workers(file: &File, index: &Arc<Index>) -> Vec<Worker> {
     let mut pool = Vec::new();
-    if &index.magic != b"GC12"
+    if &index.magic != b"GC13"
+        && &index.magic != b"GC12"
         && &index.magic != b"GC11"
         && &index.magic != b"GC10"
         && &index.magic != b"GCA9"
