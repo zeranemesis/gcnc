@@ -25,12 +25,9 @@ impl RangeEncoder {
     pub fn encode_bit(&mut self, bit: u8, prob_one: u32) {
         debug_assert!((1..=4095).contains(&prob_one));
         let bound = (self.range >> 12) * prob_one;
-        if bit != 0 {
-            self.range = bound;
-        } else {
-            self.low = self.low.wrapping_add(bound);
-            self.range -= bound;
-        }
+        let offset = if bit == 0 { bound } else { 0 };
+        self.low = self.low.wrapping_add(offset);
+        self.range = if bit == 0 { self.range - bound } else { bound };
 
         while (self.low ^ self.low.wrapping_add(self.range)) < TOP
             || (self.range < BOTTOM && {
@@ -42,6 +39,12 @@ impl RangeEncoder {
             self.low <<= 8;
             self.range <<= 8;
         }
+    }
+
+    /// Current compressed byte length emitted so far (for fast early-bailout on random blobs).
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.out.len()
     }
 
     /// Finalize encoding and return the compressed byte buffer.
@@ -95,14 +98,10 @@ impl<'a> RangeDecoder<'a> {
         debug_assert!((1..=4095).contains(&prob_one));
         let bound = (self.range >> 12) * prob_one;
         let diff = self.code.wrapping_sub(self.low);
-        let bit = if diff < bound {
-            self.range = bound;
-            1
-        } else {
-            self.low = self.low.wrapping_add(bound);
-            self.range -= bound;
-            0
-        };
+        let bit = u8::from(diff < bound);
+        let offset = if bit == 0 { bound } else { 0 };
+        self.low = self.low.wrapping_add(offset);
+        self.range = if bit == 0 { self.range - bound } else { bound };
 
         while (self.low ^ self.low.wrapping_add(self.range)) < TOP
             || (self.range < BOTTOM && {
@@ -131,7 +130,9 @@ mod tests {
         let mut probs = Vec::with_capacity(n);
 
         for i in 0..n {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let bit = ((seed >> 63) & 1) as u8;
             let p = match i % 7 {
                 0 => 1,

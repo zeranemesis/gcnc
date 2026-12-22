@@ -1,12 +1,6 @@
-//! From-scratch deterministic integer neural predictor specialized for GameCube data (v0.5 - AVX2 Fast).
-//!
-//! Upgrades over v0.4 while remaining 100.000% pure-integer, bit-exact deterministic across all CPUs:
-//! - `NUM_INPUTS = 8` (7 GameCube context models + 1 two-tier LZ matcher): aligns cleanly to a
-//!   single 256-bit AVX2 `i32x8` vector (`_mm256_mullo_epi32` + `_mm256_add_epi32`), which produces
-//!   BIT-EXACT identical results to the scalar fallback on x86, ARM, and WASM!
-//! - Reusable `GcNeuralModel::reset()` per worker thread: eliminates ~3 GB of OS page-faulting
-//!   and heap allocations across chunks.
-//! - Zero integer divisions (`idiv`) anywhere in the hot loop.
+//! Integer neural context mixer for GameCube and 3DS data.
+//! Profile 1 keeps the v8 MLP. Profiles 2 to 4 use online logistic heads.
+//! AVX2, ARM NEON, WASM SIMD128 and scalar implementations share the exact same fixed-point arithmetic.
 
 use crate::fixed::{clamp_i32, sigmoid_q12, stretch_q8, tanh_q12, PROB_SCALE};
 
@@ -130,16 +124,52 @@ fn state_next(state: u8, bit: u8) -> u8 {
     (n1 << 4) | n0
 }
 
+/// Runtime check for bit-exact SIMD availability (AVX2 / ARM NEON / WASM SIMD128),
+/// respecting `GCNC_SCALAR=1`.
+pub(crate) fn simd_enabled() -> bool {
+    static SIMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SIMD.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        let available = std::is_x86_feature_detected!("avx2");
+        #[cfg(target_arch = "aarch64")]
+        let available = true;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let available = true;
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        let available = false;
+        available && std::env::var_os("GCNC_SCALAR").is_none()
+    })
+}
+
+// Shared by the integer layout and residual selectors. Keep dispatch here
+// so callers cannot request AVX2 on a CPU that does not support it.
+pub(crate) fn selector_dot(a: &[i32; 8], b: &[i32; 8]) -> i32 {
+    dot8_i32(a, b, simd_enabled())
+}
 /// Bit-exact 8-element `i32` dot product.
-/// Uses AVX2 when available on x86_64; strictly identical to scalar wrapping `i32` sum.
+/// Uses AVX2 on x86_64, NEON on aarch64, or SIMD128 on wasm32 when enabled;
+/// strictly identical to scalar wrapping `i32` sum.
 #[inline(always)]
-fn dot8_i32(a: &[i32; 8], b: &[i32; 8], use_avx2: bool) -> i32 {
+pub(crate) fn dot8_i32(a: &[i32; 8], b: &[i32; 8], use_simd: bool) -> i32 {
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
-        // SAFETY: `use_avx2` is only true when `is_x86_feature_detected!("avx2")` succeeded.
+    if use_simd {
+        // SAFETY: `use_simd` is only true when `is_x86_feature_detected!("avx2")` succeeded.
         return unsafe { dot8_i32_avx2(a, b) };
     }
-    let _ = use_avx2;
+    #[cfg(target_arch = "aarch64")]
+    if use_simd {
+        // SAFETY: NEON (`asimd`) is mandatory on all aarch64 targets.
+        return unsafe { dot8_i32_neon(a, b) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if use_simd {
+        return unsafe { dot8_i32_wasm(a, b) };
+    }
+    let _ = use_simd;
     a[0].wrapping_mul(b[0])
         .wrapping_add(a[1].wrapping_mul(b[1]))
         .wrapping_add(a[2].wrapping_mul(b[2]))
@@ -148,6 +178,33 @@ fn dot8_i32(a: &[i32; 8], b: &[i32; 8], use_avx2: bool) -> i32 {
         .wrapping_add(a[5].wrapping_mul(b[5]))
         .wrapping_add(a[6].wrapping_mul(b[6]))
         .wrapping_add(a[7].wrapping_mul(b[7]))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot8_i32_neon(a: &[i32; 8], b: &[i32; 8]) -> i32 {
+    use std::arch::aarch64::*;
+    let a0 = vld1q_s32(a.as_ptr());
+    let b0 = vld1q_s32(b.as_ptr());
+    let a1 = vld1q_s32(a.as_ptr().add(4));
+    let b1 = vld1q_s32(b.as_ptr().add(4));
+    let p0 = vmulq_s32(a0, b0);
+    let p1 = vmulq_s32(a1, b1);
+    vaddvq_s32(vaddq_s32(p0, p1))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn dot8_i32_wasm(a: &[i32; 8], b: &[i32; 8]) -> i32 {
+    use std::arch::wasm32::*;
+    let a0 = v128_load(a.as_ptr() as *const v128);
+    let b0 = v128_load(b.as_ptr() as *const v128);
+    let a1 = v128_load(a.as_ptr().add(4) as *const v128);
+    let b1 = v128_load(b.as_ptr().add(4) as *const v128);
+    let sum4 = i32x4_add(i32x4_mul(a0, b0), i32x4_mul(a1, b1));
+    i32x4_extract_lane::<0>(sum4)
+        .wrapping_add(i32x4_extract_lane::<1>(sum4))
+        .wrapping_add(i32x4_extract_lane::<2>(sum4))
+        .wrapping_add(i32x4_extract_lane::<3>(sum4))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -170,21 +227,66 @@ unsafe fn dot8_i32_avx2(a: &[i32; 8], b: &[i32; 8]) -> i32 {
 
 /// Bit-exact 8-element integer weight update: `w[i] = clamp(w[i] + ((scale * x[i]) >> shift), -16384, 16384)`.
 #[inline(always)]
-fn update8_weights_i32<const SHIFT: i32>(
+pub(crate) fn update8_weights_i32<const SHIFT: i32>(
     w: &mut [i32; 8],
     x: &[i32; 8],
     scale: i32,
-    use_avx2: bool,
+    use_simd: bool,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
+    if use_simd {
         unsafe { update8_weights_avx2::<SHIFT>(w, x, scale) };
         return;
     }
-    let _ = use_avx2;
+    #[cfg(target_arch = "aarch64")]
+    if use_simd {
+        unsafe { update8_weights_neon::<SHIFT>(w, x, scale) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if use_simd {
+        unsafe { update8_weights_wasm::<SHIFT>(w, x, scale) };
+        return;
+    }
+    let _ = use_simd;
     for i in 0..8 {
         let grad = scale.wrapping_mul(x[i]) >> SHIFT;
         w[i] = clamp_i32(w[i] + grad, -16384, 16384);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn update8_weights_neon<const SHIFT: i32>(w: &mut [i32; 8], x: &[i32; 8], scale: i32) {
+    use std::arch::aarch64::*;
+    let vs = vdupq_n_s32(scale);
+    let lo = vdupq_n_s32(-16384);
+    let hi = vdupq_n_s32(16384);
+    for offset in [0usize, 4usize] {
+        let vw = vld1q_s32(w.as_ptr().add(offset));
+        let vx = vld1q_s32(x.as_ptr().add(offset));
+        let prod = vmulq_s32(vs, vx);
+        let grad = vshrq_n_s32::<SHIFT>(prod);
+        let updated = vaddq_s32(vw, grad);
+        let clamped = vminq_s32(vmaxq_s32(updated, lo), hi);
+        vst1q_s32(w.as_mut_ptr().add(offset), clamped);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn update8_weights_wasm<const SHIFT: i32>(w: &mut [i32; 8], x: &[i32; 8], scale: i32) {
+    use std::arch::wasm32::*;
+    let vs = i32x4_splat(scale);
+    let lo = i32x4_splat(-16384);
+    let hi = i32x4_splat(16384);
+    for offset in [0usize, 4usize] {
+        let vw = v128_load(w.as_ptr().add(offset) as *const v128);
+        let vx = v128_load(x.as_ptr().add(offset) as *const v128);
+        let prod = i32x4_mul(vs, vx);
+        let grad = i32x4_shr(prod, SHIFT as u32);
+        let updated = i32x4_add(vw, grad);
+        let clamped = i32x4_min(i32x4_max(updated, lo), hi);
+        v128_store(w.as_mut_ptr().add(offset) as *mut v128, clamped);
     }
 }
 
@@ -390,6 +492,7 @@ impl NeuralHead {
 
 /// Fast AVX2-accelerated, reusable GameCube-specialized deterministic integer neural predictor (v0.5).
 pub struct GcNeuralModel {
+    pub profile: u8,
     use_avx2: bool,
     ring: Vec<u8>,
     pos: usize,
@@ -428,8 +531,17 @@ pub struct GcNeuralModel {
 impl GcNeuralModel {
     pub fn new() -> Self {
         #[cfg(target_arch = "x86_64")]
-        let use_avx2 = std::is_x86_feature_detected!("avx2");
-        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 =
+            std::is_x86_feature_detected!("avx2") && std::env::var_os("GCNC_SCALAR").is_none();
+        #[cfg(target_arch = "aarch64")]
+        let use_avx2 = std::env::var_os("GCNC_SCALAR").is_none();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let use_avx2 = std::env::var_os("GCNC_SCALAR").is_none();
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         let use_avx2 = false;
 
         let mut heads = Vec::with_capacity(NUM_HEADS);
@@ -449,6 +561,7 @@ impl GcNeuralModel {
         let maps = std::array::from_fn(|_| StateMap::new());
 
         let mut m = Self {
+            profile: 1,
             use_avx2,
             ring: vec![0u8; RING_SIZE],
             pos: 0,
@@ -524,7 +637,12 @@ impl GcNeuralModel {
 
     #[inline]
     fn prepare_byte_contexts(&mut self) {
-        let align = (self.pos & 3) as u32;
+        // Mode 3 pools unaligned byte lanes. Mode 4 uses the previous ARM opcode.
+        let align = if self.profile == 3 {
+            0
+        } else {
+            (self.pos & 3) as u32
+        };
         self.byte_align = align;
 
         let b1 = self.hist(1);
@@ -535,7 +653,9 @@ impl GcNeuralModel {
         let b6 = self.hist(6);
 
         let cur_word_start = align as usize;
-        let cur_op = if cur_word_start == 0 {
+        let cur_op = if self.profile == 4 {
+            self.hist(cur_word_start + 1)
+        } else if cur_word_start == 0 {
             0
         } else {
             self.hist(cur_word_start) >> 2
@@ -632,7 +752,13 @@ impl GcNeuralModel {
         inputs[NUM_CTX_MODELS] = stretch_q8(p_match);
 
         let head_idx = ((align as usize) << 3) | self.bit_pos;
-        let (nn_prob, hidden, skipped_hidden) = self.heads[head_idx].forward(&inputs, self.use_avx2);
+        let head = &self.heads[head_idx];
+        let (nn_prob, hidden, skipped_hidden) = if self.profile == 1 {
+            head.forward(&inputs, self.use_avx2)
+        } else {
+            let logit = (dot8_i32(&head.w_skip, &inputs, self.use_avx2) >> 12) + head.b2;
+            (sigmoid_q12(logit), [0; NUM_HIDDEN], true)
+        };
         let (final_prob, sse_idx) = self.sse.predict(head_idx, nn_prob);
 
         self.last_inputs = inputs;
@@ -707,8 +833,8 @@ impl GcNeuralModel {
                     | (self.hist(2) << 8)
                     | self.hist(1);
                 let h4 = hash_u32(w4) as usize & (MATCH4_SIZE - 1);
-                let h6 = hash_u32(w4 ^ (self.hist(5) << 8) ^ self.hist(6)) as usize
-                    & (MATCH6_SIZE - 1);
+                let h6 =
+                    hash_u32(w4 ^ (self.hist(5) << 8) ^ self.hist(6)) as usize & (MATCH6_SIZE - 1);
 
                 if self.match_len == 0 {
                     let cand6 = self.match6_table[h6] as usize;
@@ -755,17 +881,27 @@ mod tests {
 
     #[test]
     fn avx2_matches_scalar_bit_exact() {
+        #[cfg(target_arch = "x86_64")]
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
         let a = [-12345, 9876, -4096, 16384, -1, 0, 7777, -15999];
         let b = [2048, -2047, 513, -1024, 1999, -888, 333, 127];
         let scalar = dot8_i32(&a, &b, false);
         let simd = dot8_i32(&a, &b, true);
-        assert_eq!(scalar, simd, "AVX2 dot8 MUST be 100% bit-exact identical to scalar!");
+        assert_eq!(
+            scalar, simd,
+            "AVX2 dot8 MUST be 100% bit-exact identical to scalar!"
+        );
 
         let mut w_scalar = a;
         let mut w_simd = a;
         update8_weights_i32::<16>(&mut w_scalar, &b, -3719, false);
         update8_weights_i32::<16>(&mut w_simd, &b, -3719, true);
-        assert_eq!(w_scalar, w_simd, "AVX2 weight update MUST be 100% bit-exact identical to scalar!");
+        assert_eq!(
+            w_scalar, w_simd,
+            "AVX2 weight update MUST be 100% bit-exact identical to scalar!"
+        );
 
         // Also verify reset() produces identical state to new()
         let mut m1 = GcNeuralModel::new();
@@ -776,9 +912,81 @@ mod tests {
         m1.reset();
         let mut m2 = GcNeuralModel::new();
         for bit in [0u8, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1] {
-            assert_eq!(m1.predict_bit(), m2.predict_bit(), "reset() diverged from new()!");
+            assert_eq!(
+                m1.predict_bit(),
+                m2.predict_bit(),
+                "reset() diverged from new()!"
+            );
             m1.update_bit(bit);
             m2.update_bit(bit);
+        }
+    }
+}
+
+// Optional lab tool. Export the exact integer inputs and expected probabilities
+// of independent online linear heads. No trace is needed to decode archives.
+#[test]
+#[ignore = "requires GCNC_SAMPLE and GCNC_TRACE"]
+fn export_gpu_trace() {
+    use std::{
+        fs::File,
+        io::{BufWriter, Read, Seek, SeekFrom, Write},
+    };
+    let mut f = File::open(std::env::var("GCNC_SAMPLE").unwrap()).unwrap();
+    let mut out = BufWriter::new(File::create_new(std::env::var("GCNC_TRACE").unwrap()).unwrap());
+    for x in -2048..=2048 {
+        out.write_all(&sigmoid_q12(x).to_le_bytes()).unwrap();
+    }
+    let mut m = GcNeuralModel::new();
+    m.profile = 2;
+    let mut buf = [0u8; 4096];
+    for i in 0..128 {
+        f.seek(SeekFrom::Start(
+            f.metadata().unwrap().len().saturating_sub(4096) * i / 128,
+        ))
+        .unwrap();
+        f.read_exact(&mut buf).unwrap();
+        m.reset();
+        let mut heads = vec![Vec::<i32>::new(); 32];
+        for byte in buf {
+            for j in (0..8).rev() {
+                let b = (byte >> j) & 1;
+                m.predict_bit();
+                if m.last_fast_match_idx.is_none() {
+                    let v = &mut heads[m.last_head];
+                    v.extend(m.last_inputs);
+                    v.push(b as i32);
+                    v.push(m.last_nn_prob as i32);
+                }
+                m.update_bit(b);
+            }
+        }
+        for h in heads {
+            out.write_all(&((h.len() / 10) as u32).to_le_bytes())
+                .unwrap();
+            for x in h {
+                out.write_all(&x.to_le_bytes()).unwrap();
+            }
+        }
+    }
+    out.flush().unwrap();
+}
+
+#[test]
+fn full_predictor_matches_scalar() {
+    let mut a = GcNeuralModel::new();
+    let mut b = GcNeuralModel::new();
+    b.use_avx2 = false;
+    for profile in 1..=4 {
+        a.profile = profile;
+        b.profile = profile;
+        a.reset();
+        b.reset();
+        for i in 0..40000u32 {
+            let bit = ((i.wrapping_mul(0x958dc183) >> (i % 31)) & 1) as u8;
+            assert_eq!(a.predict_bit(), b.predict_bit());
+            a.update_bit(bit);
+            b.update_bit(bit);
         }
     }
 }

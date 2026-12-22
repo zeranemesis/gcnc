@@ -114,8 +114,16 @@ pub fn detect_lfg_block(block: &[u8]) -> Option<[u32; LFG_SEED_WORDS]> {
         for k in 0..4 {
             let i = LFG_K + k;
             let wi = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
-            let w1 = u32::from_be_bytes(block[(i - LFG_K) * 4..(i - LFG_K) * 4 + 4].try_into().unwrap());
-            let w2 = u32::from_be_bytes(block[(i - LFG_J) * 4..(i - LFG_J) * 4 + 4].try_into().unwrap());
+            let w1 = u32::from_be_bytes(
+                block[(i - LFG_K) * 4..(i - LFG_K) * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let w2 = u32::from_be_bytes(
+                block[(i - LFG_J) * 4..(i - LFG_J) * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
             if wi != (w1 ^ w2) {
                 return None;
             }
@@ -244,6 +252,9 @@ mod tests {
             other_blocks,
             (other_blocks * LFG_BLOCK_SIZE) as f64 / 1048576.0
         );
-        assert!(lfg_blocks > 30_000, "Expected >30,000 LFG junk blocks in Animal Crossing");
+        assert!(
+            lfg_blocks > 30_000,
+            "Expected >30,000 LFG junk blocks in Animal Crossing"
+        );
     }
 }

@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.gcnc" android:versionCode="15" android:versionName="0.15.0">
+<uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+<application android:allowBackup="false" android:label="GCNC" android:extractNativeLibs="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+ <activity android:name=".App" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|screenLayout|smallestScreenSize">
+  <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+ </activity>
+ <provider android:name=".Disc" android:authorities="org.gcnc.stream" android:grantUriPermissions="true" android:exported="false"/>
+</application>
+</manifest>

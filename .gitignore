@@ -1,6 +1,9 @@
 /target
 /testdata
-Cargo.lock
+**/__pycache__/
+*.pyc
+*.pdb
+*.log
 
 # Never commit game images, archives, or binaries
 *.iso
@@ -9,7 +12,11 @@ Cargo.lock
 *.gcz
 *.wia
 *.wbfs
+*.3ds
+*.cia
+*.nds
 *.gcnc
+*.gcr
 *.dol
 *.szs
 *.thp

@@ -1,17 +1,6 @@
-//! Custom `.gcnc` v4 GameCube-aware deterministic container format.
-//!
-//! 4-stage lossless deterministic pipeline (zero external crates, zero floating-point):
-//!   Stage 0 (GameCube Yaz0):    Parallel FST-guided `.szs` (Yaz0) unpacking + sparse exact token
-//!                               patches against Nintendo's Yaz0 matcher (exposes 80%+ cross-scene
-//!                               duplication in games like Super Mario Sunshine, Wind Waker, etc.).
-//!   Stage 1 (Disc/Block Layer): Parallel 32 KiB GameCube LFG junk elimination (32 KiB -> 68 B seed)
-//!                               + zero-block elimination (32 KiB -> 0 B).
-//!   Stage 2 (Cross-File Dedup): Deterministic FastCDC Gear-hash content-defined chunking
-//!                               to collapse shifted duplicates across files and unpacked scenes.
-//!   Stage 3 (Neural Core):      Parallel 256 KiB chunks with fast integer entropy gating (skips
-//!                               incompressible `.thp` MJPEG video at >5 GB/s), automatic GameCube
-//!                               asset transforms (PowerPC branch filter, stride-4/2 lane delta),
-//!                               and division-free 100% integer 32-head MLP + SSE + Range Coder.
+//! GCNC inner frame codec. Reads versions 8 and 9 and writes version 9.
+//! Disc transforms, block classification, FastCDC, reversible asset filters,
+//! adaptive bit prediction and range coding. See archive.rs for indexing.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -35,7 +24,7 @@ use crate::gc_yaz0::{encode_token_patch, parse_yaz0, reconstruct_yaz0_from_patch
 use crate::model::GcNeuralModel;
 
 pub const MAGIC: &[u8; 4] = b"GCNC";
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
 
 const FLAG_HAS_BLOCK_LAYER: u16 = 1 << 0;
@@ -53,6 +42,8 @@ const CHUNK_MODE_NEURAL: u8 = 1;
 /// Detailed compression stage statistics (for CLI diagnostics).
 #[derive(Debug, Clone, Default)]
 pub struct CompressStats {
+    pub profiles: [usize; 5],
+    pub ctr_chunks: usize,
     pub thp_frames: usize,
     pub thp_orig_bytes: usize,
     pub thp_comp_bytes: usize,
@@ -84,7 +75,7 @@ pub fn fnv1a_64(data: &[u8]) -> u64 {
     hash
 }
 
-fn compress_chunk_neural_with(model: &mut GcNeuralModel, raw: &[u8]) -> Vec<u8> {
+pub(crate) fn compress_chunk_neural_with(model: &mut GcNeuralModel, raw: &[u8]) -> Vec<u8> {
     model.reset();
     let mut enc = RangeEncoder::new(raw.len() / 2);
 
@@ -99,7 +90,7 @@ fn compress_chunk_neural_with(model: &mut GcNeuralModel, raw: &[u8]) -> Vec<u8> 
     enc.finish()
 }
 
-fn decompress_chunk_neural_with(
+pub(crate) fn decompress_chunk_neural_with(
     model: &mut GcNeuralModel,
     payload: &[u8],
     raw_len: usize,
@@ -123,7 +114,12 @@ fn decompress_chunk_neural_with(
 
 /// Pure-std deterministic parallel map with reusable per-worker state (`S`) and a lock-free
 /// `AtomicUsize` work queue. Eliminates both batch-barrier stragglers AND per-chunk allocations.
-fn parallel_map_with_state<S, T, Init, F>(count: usize, threads: usize, init: Init, f: F) -> Vec<T>
+pub(crate) fn parallel_map_with_state<S, T, Init, F>(
+    count: usize,
+    threads: usize,
+    init: Init,
+    f: F,
+) -> Vec<T>
 where
     T: Send,
     Init: Fn() -> S + Sync,
@@ -160,7 +156,7 @@ where
         .collect()
 }
 
-fn parallel_map<T, F>(count: usize, threads: usize, f: F) -> Vec<T>
+pub(crate) fn parallel_map<T, F>(count: usize, threads: usize, f: F) -> Vec<T>
 where
     T: Send,
     F: Fn(usize) -> T + Sync,
@@ -175,6 +171,8 @@ fn compress_chunks_parallel(
     chunk_size: usize,
     threads: usize,
     allow_fast_skip: bool,
+    ctr: bool,
+    fast: bool,
 ) -> (Vec<(u8, u8, u32, u32, Vec<u8>)>, usize) {
     let chunks: Vec<&[u8]> = if data.is_empty() {
         Vec::new()
@@ -195,12 +193,54 @@ fn compress_chunks_parallel(
                     (CHUNK_MODE_RAW, 0, orig_len, orig_len, chunk.to_vec()),
                 );
             }
-            let (tid, transformed) = apply_best_transform(chunk);
-            let dec_len = transformed.len() as u32;
+            let (mut tid, mut transformed) = apply_best_transform(chunk, ctr);
+            if fast {
+                let payload = crate::fast::encode(&transformed);
+                return if payload.len() < chunk.len() {
+                    (false, (5, tid, orig_len, transformed.len() as u32, payload))
+                } else {
+                    (
+                        false,
+                        (CHUNK_MODE_RAW, 0, orig_len, orig_len, chunk.to_vec()),
+                    )
+                };
+            }
             let model = model_slot.get_or_insert_with(GcNeuralModel::new);
+            // Compare coded lengths on the same prefix; only the selected
+            // profile travels on disk. Avoid pilot work on short metadata.
+            let mut mode = 2;
+            if transformed.len() >= 65536 {
+                let score = |model: &mut GcNeuralModel, x: &[u8], profile: u8| {
+                    model.profile = profile;
+                    compress_chunk_neural_with(model, &x[..x.len().min(2048)]).len()
+                };
+                if tid == 8 || tid == 7 {
+                    let (old_id, old) = apply_best_transform(chunk, false);
+                    let profile = if tid == 7 { 4 } else { 2 };
+                    if old.len() < transformed.len()
+                        || score(model, &old, 2) <= score(model, &transformed, profile) + 24
+                    {
+                        tid = old_id;
+                        transformed = old;
+                    } else {
+                        mode = profile;
+                    }
+                }
+                if transformed.len() >= 65536 {
+                    let alt = match tid {
+                        2..=5 | 8 => 3,
+                        _ => 1,
+                    };
+                    if score(model, &transformed, alt) + 32 < score(model, &transformed, mode) {
+                        mode = alt;
+                    }
+                }
+            }
+            let dec_len = transformed.len() as u32;
+            model.profile = mode;
             let neural = compress_chunk_neural_with(model, &transformed);
             if neural.len() < chunk.len() {
-                (false, (CHUNK_MODE_NEURAL, tid, orig_len, dec_len, neural))
+                (false, (mode, tid, orig_len, dec_len, neural))
             } else {
                 (
                     false,
@@ -241,8 +281,16 @@ fn decompress_chunks_parallel(
                         Ok(payload.to_vec())
                     }
                 }
-                CHUNK_MODE_NEURAL => {
+                5 => {
+                    let raw = revert_transform(tid, crate::fast::decode(payload, dec_len))?;
+                    if raw.len() != orig_len {
+                        return Err("fast chunk length mismatch".into());
+                    }
+                    Ok(raw)
+                }
+                CHUNK_MODE_NEURAL..=4 => {
                     let model = model_slot.get_or_insert_with(GcNeuralModel::new);
+                    model.profile = mode;
                     let buf = decompress_chunk_neural_with(model, payload, dec_len);
                     let restored = revert_transform(tid, buf)?;
                     if restored.len() != orig_len {
@@ -484,20 +532,15 @@ fn run_stage0_thp(input: &[u8], threads: usize) -> Option<Stage0ThpOutput> {
         return None;
     }
 
-    let gops = parallel_map_with_state(
-        gop_jobs.len(),
-        threads,
-        ThpGopWorkspace::new,
-        |ws, idx| {
-            let group = &gop_jobs[idx];
-            let slices: Vec<&[u8]> = group
-                .iter()
-                .map(|&(off, len)| &input[off..off + len])
-                .collect();
-            let payload = compress_thp_gop_with(ws, &slices);
-            (group.len() as u16, payload)
-        },
-    );
+    let gops = parallel_map_with_state(gop_jobs.len(), threads, ThpGopWorkspace::new, |ws, idx| {
+        let group = &gop_jobs[idx];
+        let slices: Vec<&[u8]> = group
+            .iter()
+            .map(|&(off, len)| &input[off..off + len])
+            .collect();
+        let payload = compress_thp_gop_with(ws, &slices);
+        (group.len() as u16, payload)
+    });
     let comp_vid_bytes: usize = gops.iter().map(|(_, p)| p.len()).sum();
 
     Some(Stage0ThpOutput {
@@ -568,50 +611,24 @@ fn run_stage1_block_scan(
     let full_blocks = input.len() / LFG_BLOCK_SIZE;
     let tail_offset = full_blocks * LFG_BLOCK_SIZE;
 
-    let blocks_per_worker = (full_blocks + threads - 1) / threads.max(1);
-    let mut classes: Vec<BlockClass> = Vec::with_capacity(full_blocks);
-
-    if full_blocks > 0 {
-        let parts: Vec<Vec<BlockClass>> = thread::scope(|s| {
-            let mut handles = Vec::new();
-            for w in 0..threads.max(1) {
-                let start = w * blocks_per_worker;
-                if start >= full_blocks {
-                    break;
+    let workers = if full_blocks < 128 { 1 } else { threads };
+    let classes = parallel_map(full_blocks, workers, |b| {
+        let blk_start = b * LFG_BLOCK_SIZE;
+        let slice = &input[blk_start..blk_start + LFG_BLOCK_SIZE];
+        match mask_block_with_yaz0(slice, blk_start, yaz0_spans) {
+            None => BlockClass::Zero,
+            Some(Some(masked)) => BlockClass::MaskedData(masked),
+            Some(None) => {
+                if slice.iter().all(|&x| x == 0) {
+                    return BlockClass::Zero;
+                } else if let Some(seed) = detect_lfg_block(slice) {
+                    return BlockClass::Lfg(seed);
+                } else {
+                    return BlockClass::Data;
                 }
-                let end = (start + blocks_per_worker).min(full_blocks);
-                handles.push(s.spawn(move || {
-                    let mut local = Vec::with_capacity(end - start);
-                    for b in start..end {
-                        let blk_start = b * LFG_BLOCK_SIZE;
-                        let slice = &input[blk_start..blk_start + LFG_BLOCK_SIZE];
-                        match mask_block_with_yaz0(slice, blk_start, yaz0_spans) {
-                            None => local.push(BlockClass::Zero),
-                            Some(Some(masked)) => local.push(BlockClass::MaskedData(masked)),
-                            Some(None) => {
-                                if slice.iter().all(|&x| x == 0) {
-                                    local.push(BlockClass::Zero);
-                                } else if let Some(seed) = detect_lfg_block(slice) {
-                                    local.push(BlockClass::Lfg(seed));
-                                } else {
-                                    local.push(BlockClass::Data);
-                                }
-                            }
-                        }
-                    }
-                    local
-                }));
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("stage1 worker panicked"))
-                .collect()
-        });
-        for p in parts {
-            classes.extend(p);
         }
-    }
-
+    });
     let mut tags = Vec::with_capacity(full_blocks);
     let mut lfg_seeds = Vec::new();
     let mut real_data = Vec::new();
@@ -655,12 +672,32 @@ fn run_stage1_block_scan(
     (tags, lfg_seeds, real_data, lfg_count, zero_count)
 }
 
-/// Compress `input` into a deterministic `.gcnc` v4 archive using up to `threads` CPU threads.
+/// Compress `input` into a deterministic `.gcnc` v8/v9 frame using up to `threads` CPU threads.
 /// Output bytes are 100% identical regardless of `threads`.
 pub fn compress_bytes_with_stats(
     input: &[u8],
     chunk_size: usize,
     threads: usize,
+) -> (Vec<u8>, CompressStats) {
+    compress_frame(input, chunk_size, threads, is_ctr(input), false)
+}
+
+/// Detect 3DS NCSD (.3ds), NCCH (.cxi/.cfa) or unencrypted CIA (.cia) content.
+pub fn is_ctr(input: &[u8]) -> bool {
+    if matches!(input.get(256..260), Some(b"NCSD" | b"NCCH")) {
+        return true;
+    }
+    crate::assets::cia_content_offset(input)
+        .and_then(|off| input.get(off + 256..off + 260))
+        .is_some_and(|m| m == b"NCCH")
+}
+
+pub fn compress_frame(
+    input: &[u8],
+    chunk_size: usize,
+    threads: usize,
+    ctr: bool,
+    fast: bool,
 ) -> (Vec<u8>, CompressStats) {
     let chunk_size = chunk_size.max(4096);
     let threads = threads.max(1);
@@ -728,11 +765,11 @@ pub fn compress_bytes_with_stats(
         // lets the 7/8 noisy 4-bit nibbles fast-skip at >4 GB/s!
         let audio_split = encode_stride_split(&thp.audio_stream, 8);
         let (layout_chunks, _) =
-            compress_chunks_parallel(&thp.layout_raw, chunk_size, threads, false);
+            compress_chunks_parallel(&thp.layout_raw, chunk_size, threads, false, false, fast);
         let (skel_chunks, _) =
-            compress_chunks_parallel(&thp.skel_stream, chunk_size, threads, true);
+            compress_chunks_parallel(&thp.skel_stream, chunk_size, threads, true, false, fast);
         let (audio_chunks, _) =
-            compress_chunks_parallel(&audio_split, chunk_size, threads, true);
+            compress_chunks_parallel(&audio_split, chunk_size, threads, true, false, fast);
 
         let write_chunks = |dst: &mut Vec<u8>, chunks: Vec<(u8, u8, u32, u32, Vec<u8>)>| {
             dst.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
@@ -779,8 +816,14 @@ pub fn compress_bytes_with_stats(
         real_data_owned.extend_from_slice(&s0.raw_stream);
 
         // Compress the sparse Yaz0 patch+tail stream in parallel
-        let (patch_chunks, _) =
-            compress_chunks_parallel(&s0.patch_tail_stream, chunk_size, threads, false);
+        let (patch_chunks, _) = compress_chunks_parallel(
+            &s0.patch_tail_stream,
+            chunk_size,
+            threads,
+            false,
+            false,
+            fast,
+        );
 
         stage0_header.extend_from_slice(&(disc_real_len as u64).to_le_bytes());
         stage0_header.extend_from_slice(&(s0.entries.len() as u32).to_le_bytes());
@@ -817,7 +860,8 @@ pub fn compress_bytes_with_stats(
         if dedup_res.unique_stream.len() + ops_raw.len() + 4096 < real_data.len() {
             flags |= FLAG_HAS_DEDUP;
             stats.dedup_enabled = true;
-            let (ops_chunks, _) = compress_chunks_parallel(&ops_raw, chunk_size, threads, false);
+            let (ops_chunks, _) =
+                compress_chunks_parallel(&ops_raw, chunk_size, threads, false, false, fast);
             stage2_header.extend_from_slice(&(real_data.len() as u64).to_le_bytes());
             stage2_header.extend_from_slice(&(ops_chunks.len() as u32).to_le_bytes());
             for (mode, tid, raw_len, dec_len, payload) in ops_chunks {
@@ -841,12 +885,16 @@ pub fn compress_bytes_with_stats(
 
     // --- Stage 3: Parallel Fast-Entropy-Gated, Asset-Filtered Deterministic Neural Compression ---
     let (encoded_chunks, fast_skips) =
-        compress_chunks_parallel(neural_input, chunk_size, threads, true);
+        compress_chunks_parallel(neural_input, chunk_size, threads, true, ctr, fast);
     let num_chunks = encoded_chunks.len();
     stats.fast_skip_chunks = fast_skips;
 
     for &(mode, tid, _, _, _) in &encoded_chunks {
-        if mode == CHUNK_MODE_NEURAL {
+        if mode != CHUNK_MODE_RAW {
+            stats.profiles[mode as usize - 1] += 1;
+            if tid == 7 || tid == 8 {
+                stats.ctr_chunks += 1;
+            }
             stats.neural_chunks += 1;
             if tid == crate::asset_filter::TRANSFORM_PPC
                 || tid == crate::asset_filter::TRANSFORM_PPC_LZ
@@ -869,8 +917,11 @@ pub fn compress_bytes_with_stats(
         }
     }
 
-    // --- Serialize GCNC v8 Archive ---
-    let total_chunk_bytes: usize = encoded_chunks.iter().map(|(_, _, _, _, p)| 14 + p.len()).sum();
+    // --- Serialize GCNC v9 frame ---
+    let total_chunk_bytes: usize = encoded_chunks
+        .iter()
+        .map(|(_, _, _, _, p)| 14 + p.len())
+        .sum();
     let mut out = Vec::with_capacity(
         32 + stage0_header.len()
             + stage0_thp_header.len()
@@ -915,6 +966,9 @@ fn read_chunk_specs<'a>(
     pos: &mut usize,
     count: usize,
 ) -> Result<(Vec<(u8, u8, usize, usize, &'a [u8])>, usize), String> {
+    if count > archive.len().saturating_sub(*pos) / 14 {
+        return Err("Invalid chunk count".into());
+    }
     let mut specs = Vec::with_capacity(count);
     let mut total_len = 0usize;
     for i in 0..count {
@@ -931,14 +985,20 @@ fn read_chunk_specs<'a>(
         if *pos + payload_len > archive.len() {
             return Err(format!("Truncated chunk payload {i}"));
         }
-        specs.push((mode, tid, raw_len, dec_len, &archive[*pos..*pos + payload_len]));
+        specs.push((
+            mode,
+            tid,
+            raw_len,
+            dec_len,
+            &archive[*pos..*pos + payload_len],
+        ));
         total_len += raw_len;
         *pos += payload_len;
     }
     Ok((specs, total_len))
 }
 
-/// Decompress a `.gcnc` v4 archive and verify its bit-exact FNV-1a integrity checksum.
+/// Decompress a `.gcnc` v8/v9 frame and verify its bit-exact FNV-1a integrity checksum.
 pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, String> {
     if archive.len() < 32 {
         return Err("Archive too small".to_string());
@@ -947,11 +1007,14 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
         return Err("Invalid magic (expected GCNC)".to_string());
     }
     let version = u16::from_le_bytes([archive[4], archive[5]]);
-    if version != VERSION {
-        return Err(format!("Unsupported GCNC version: {version} (expected {VERSION})"));
+    if version != 8 && version != VERSION {
+        return Err(format!(
+            "Unsupported GCNC version: {version} (expected {VERSION})"
+        ));
     }
     let flags = u16::from_le_bytes([archive[6], archive[7]]);
-    let orig_size = u64::from_le_bytes(archive[8..16].try_into().unwrap()) as usize;
+    let orig_size = usize::try_from(u64::from_le_bytes(archive[8..16].try_into().unwrap()))
+        .map_err(|_| "frame too large for this platform")?;
     let _chunk_size = u32::from_le_bytes(archive[16..20].try_into().unwrap()) as usize;
     let num_chunks = u32::from_le_bytes(archive[20..24].try_into().unwrap()) as usize;
     let expected_checksum = u64::from_le_bytes(archive[24..32].try_into().unwrap());
@@ -965,7 +1028,8 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
             return Err("Truncated Stage 0 Yaz0 header".to_string());
         }
         let disc_real_len = u64::from_le_bytes(archive[pos..pos + 8].try_into().unwrap()) as usize;
-        let num_entries = u32::from_le_bytes(archive[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let num_entries =
+            u32::from_le_bytes(archive[pos + 8..pos + 12].try_into().unwrap()) as usize;
         pos += 12;
 
         let mut entries = Vec::with_capacity(num_entries);
@@ -993,9 +1057,11 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
         if pos + 4 > archive.len() {
             return Err("Truncated Stage 0 patch chunk count".to_string());
         }
-        let patch_chunk_count = u32::from_le_bytes(archive[pos..pos + 4].try_into().unwrap()) as usize;
+        let patch_chunk_count =
+            u32::from_le_bytes(archive[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
-        let (patch_specs, patch_total_len) = read_chunk_specs(archive, &mut pos, patch_chunk_count)?;
+        let (patch_specs, patch_total_len) =
+            read_chunk_specs(archive, &mut pos, patch_chunk_count)?;
         let patch_tail_stream = decompress_chunks_parallel(&patch_specs, patch_total_len, threads)?;
         Some((disc_real_len, entries, patch_tail_stream))
     } else {
@@ -1099,7 +1165,8 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
             return Err("Truncated Stage 2 dedup header".to_string());
         }
         let real_len = u64::from_le_bytes(archive[pos..pos + 8].try_into().unwrap()) as usize;
-        let ops_chunk_count = u32::from_le_bytes(archive[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let ops_chunk_count =
+            u32::from_le_bytes(archive[pos + 8..pos + 12].try_into().unwrap()) as usize;
         pos += 12;
         let (ops_specs, ops_total_len) = read_chunk_specs(archive, &mut pos, ops_chunk_count)?;
         let ops_bytes = decompress_chunks_parallel(&ops_specs, ops_total_len, threads)?;
@@ -1121,14 +1188,15 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
     };
 
     // Split `real_data` into `[disc_real_data | yaz0_raw_stream]` if Stage 0 was active
-    let (disc_real_slice, yaz0_raw_slice): (&[u8], &[u8]) = if let Some((disc_real_len, _, _)) = &stage0_info {
-        if *disc_real_len > real_data.len() {
-            return Err("Invalid disc_real_len in Stage 0".to_string());
-        }
-        (&real_data[..*disc_real_len], &real_data[*disc_real_len..])
-    } else {
-        (&real_data[..], &[])
-    };
+    let (disc_real_slice, yaz0_raw_slice): (&[u8], &[u8]) =
+        if let Some((disc_real_len, _, _)) = &stage0_info {
+            if *disc_real_len > real_data.len() {
+                return Err("Invalid disc_real_len in Stage 0".to_string());
+            }
+            (&real_data[..*disc_real_len], &real_data[*disc_real_len..])
+        } else {
+            (&real_data[..], &[])
+        };
 
     // --- Reverse Stage 1 (Parallel GameCube LFG & Zero Block Reconstruction) ---
     let mut final_out = if let Some((tags, seeds_bytes)) = stage1_info {
@@ -1165,7 +1233,8 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
             if data_cursor + tail_len > disc_real_slice.len() {
                 return Err("Insufficient trailing real_data bytes".to_string());
             }
-            out[tail_offset..].copy_from_slice(&disc_real_slice[data_cursor..data_cursor + tail_len]);
+            out[tail_offset..]
+                .copy_from_slice(&disc_real_slice[data_cursor..data_cursor + tail_len]);
         }
 
         let blocks_per_worker = (full_blocks + threads - 1) / threads;
@@ -1226,7 +1295,9 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
             let rlen = e.raw_len as usize;
             let plen = e.patch_len as usize;
             let tlen = e.tail_len as usize;
-            if raw_cur + rlen > yaz0_raw_slice.len() || pt_cur + plen + tlen > patch_tail_stream.len() {
+            if raw_cur + rlen > yaz0_raw_slice.len()
+                || pt_cur + plen + tlen > patch_tail_stream.len()
+            {
                 return Err("Truncated Stage 0 Yaz0 reconstruction streams".to_string());
             }
             let raw_s = &yaz0_raw_slice[raw_cur..raw_cur + rlen];
@@ -1264,11 +1335,8 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
 
     // --- Reverse Stage 0B (Parallel Bit-Exact Whole-File THP Reconstruction) ---
     if let Some((file_metas, layout_raw, skel_stream, audio_stream, gop_specs)) = stage0_thp_info {
-        let decoded_gops = parallel_map_with_state(
-            gop_specs.len(),
-            threads,
-            ThpGopWorkspace::new,
-            |ws, idx| {
+        let decoded_gops =
+            parallel_map_with_state(gop_specs.len(), threads, ThpGopWorkspace::new, |ws, idx| {
                 let (expected_fcount, payload) = gop_specs[idx];
                 let frames = decompress_thp_gop_with(ws, payload)?;
                 if frames.len() != expected_fcount {
@@ -1278,8 +1346,7 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
                     ));
                 }
                 Ok::<Vec<Vec<u8>>, String>(frames)
-            },
-        );
+            });
 
         let mut all_frames: Vec<Vec<u8>> = Vec::new();
         for gop_res in decoded_gops {
@@ -1308,7 +1375,8 @@ pub fn decompress_bytes(archive: &[u8], threads: usize) -> Result<Vec<u8>, Strin
                 let vs = u32::from_le_bytes(layout_raw[l_cur..l_cur + 4].try_into().unwrap());
                 let vl = u32::from_le_bytes(layout_raw[l_cur + 4..l_cur + 8].try_into().unwrap());
                 let a_s = u32::from_le_bytes(layout_raw[l_cur + 8..l_cur + 12].try_into().unwrap());
-                let a_l = u32::from_le_bytes(layout_raw[l_cur + 12..l_cur + 16].try_into().unwrap());
+                let a_l =
+                    u32::from_le_bytes(layout_raw[l_cur + 12..l_cur + 16].try_into().unwrap());
                 l_cur += 16;
                 layout.push((vs, vl, a_s, a_l));
             }
@@ -1369,7 +1437,10 @@ mod tests {
 
         let c1 = compress_bytes(&data, 16_384, 1);
         let c4 = compress_bytes(&data, 16_384, 4);
-        assert_eq!(c1, c4, "Compressed output must be thread-count deterministic");
+        assert_eq!(
+            c1, c4,
+            "Compressed output must be thread-count deterministic"
+        );
         assert!(c1.len() < data.len() / 2);
 
         let d1 = decompress_bytes(&c1, 1).expect("decompress 1-thread failed");
@@ -1407,10 +1478,32 @@ mod tests {
         assert_eq!(c1, c4, "Pipeline must be thread-count deterministic");
         assert_eq!(st.lfg_blocks, 2);
         assert_eq!(st.zero_blocks, 1);
-        assert!(st.dedup_enabled, "FastCDC dedup should activate on shifted copies");
-        assert!(c1.len() < 12_000, "Expected massive compression, got {} bytes", c1.len());
+        assert!(
+            st.dedup_enabled,
+            "FastCDC dedup should activate on shifted copies"
+        );
+        assert!(
+            c1.len() < 12_000,
+            "Expected massive compression, got {} bytes",
+            c1.len()
+        );
 
         let restored = decompress_bytes(&c1, 4).expect("3-stage decompress failed");
         assert_eq!(restored, disc);
     }
+}
+
+#[test]
+fn arm_to_lz_fallback_uses_final_length() {
+    let x = [17, 0, 0, 235].repeat(32768);
+    assert_eq!(apply_best_transform(&x, true).0, 7);
+    let (a, _) = compress_chunks_parallel(&x, x.len(), 1, false, true, false);
+    let (mode, tid, n, m, data) = &a[0];
+    assert_eq!(*tid, 5);
+    assert!(*m < *n);
+    assert_eq!(
+        decompress_chunks_parallel(&[(*mode, *tid, *n as usize, *m as usize, data)], x.len(), 1)
+            .unwrap(),
+        x
+    );
 }

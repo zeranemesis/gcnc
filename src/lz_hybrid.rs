@@ -17,15 +17,80 @@ fn hash4(data: &[u8], pos: usize) -> usize {
     ((w.wrapping_mul(0x9E37_79B1)) >> (32 - HASH_BITS)) as usize & HASH_MASK
 }
 
+#[derive(Default)]
+pub struct LzWorkspace {
+    head: Vec<i32>,
+    prev: Vec<i32>,
+}
+
 /// Encode `src` into a compact, homogeneous LZ77 multi-stream buffer.
-/// Returns `Some(encoded)` ONLY if `encoded.len() * 100 < src.len() * 78` (strong speed+size win).
+/// Returns `Some(encoded)` ONLY if `encoded.len() * 100 < src.len() * 82` (strong speed+size win).
+#[cfg(test)]
 pub fn try_encode_lz_hybrid(src: &[u8]) -> Option<Vec<u8>> {
+    try_encode_lz_hybrid_with(&mut LzWorkspace::default(), src)
+}
+
+#[inline(always)]
+fn find_match(
+    src: &[u8],
+    pos: usize,
+    n: usize,
+    head: &[i32],
+    prev: &[i32],
+    steps_limit: usize,
+) -> (usize, usize) {
+    if pos + MIN_MATCH > n {
+        return (0, 0);
+    }
+    let h = hash4(src, pos);
+    let mut cand = head[h];
+    let min_pos = pos.saturating_sub(WINDOW_SIZE) as i32;
+    let max_len = (n - pos).min(65535);
+    let mut best_len = MIN_MATCH - 1;
+    let mut best_dist = 0usize;
+    let mut steps = steps_limit;
+    let w0 = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+
+    while cand >= min_pos && steps > 0 {
+        let c = cand as usize;
+        let cw = u32::from_le_bytes([src[c], src[c + 1], src[c + 2], src[c + 3]]);
+        if best_len < max_len && cw == w0 && src[c + best_len] == src[pos + best_len] {
+            let mut l = 4usize;
+            while l + 8 <= max_len && src[c + l..c + l + 8] == src[pos + l..pos + l + 8] {
+                l += 8;
+            }
+            while l < max_len && src[c + l] == src[pos + l] {
+                l += 1;
+            }
+            if l > best_len {
+                best_len = l;
+                best_dist = pos - c;
+                if best_len >= 128 || best_len == max_len {
+                    break;
+                }
+            }
+        }
+        cand = prev[c];
+        steps -= 1;
+    }
+    (best_len, best_dist)
+}
+
+pub fn try_encode_lz_hybrid_with(ws: &mut LzWorkspace, src: &[u8]) -> Option<Vec<u8>> {
     if src.len() < 512 {
         return None;
     }
 
-    let mut head = vec![-1i32; HASH_SIZE];
-    let mut prev = vec![-1i32; src.len()];
+    if ws.head.len() != HASH_SIZE {
+        ws.head.resize(HASH_SIZE, -1);
+    } else {
+        ws.head.fill(-1);
+    }
+    if ws.prev.len() < src.len() {
+        ws.prev.resize(src.len(), -1);
+    }
+    let head = &mut ws.head;
+    let prev = &mut ws.prev;
 
     let mut flags = Vec::with_capacity(src.len() / 16 + 8);
     let mut lits = Vec::with_capacity(src.len() / 2);
@@ -41,42 +106,19 @@ pub fn try_encode_lz_hybrid(src: &[u8]) -> Option<Vec<u8>> {
     let n = src.len();
 
     while pos < n {
-        let mut best_len = MIN_MATCH - 1;
-        let mut best_dist = 0usize;
-
+        let (mut best_len, mut best_dist) = find_match(src, pos, n, head, prev, 16);
         if pos + MIN_MATCH <= n {
             let h = hash4(src, pos);
-            let mut cand = head[h];
-            prev[pos] = cand;
+            prev[pos] = head[h];
             head[h] = pos as i32;
+        }
 
-            let min_pos = pos.saturating_sub(WINDOW_SIZE) as i32;
-            let max_len = (n - pos).min(65535);
-            let mut steps = 16usize;
-
-            let w0 = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
-
-            while cand >= min_pos && steps > 0 {
-                let c = cand as usize;
-                let cw = u32::from_le_bytes([src[c], src[c + 1], src[c + 2], src[c + 3]]);
-                if best_len < max_len && cw == w0 && src[c + best_len] == src[pos + best_len] {
-                    let mut l = 4usize;
-                    while l + 8 <= max_len && src[c + l..c + l + 8] == src[pos + l..pos + l + 8] {
-                        l += 8;
-                    }
-                    while l < max_len && src[c + l] == src[pos + l] {
-                        l += 1;
-                    }
-                    if l > best_len {
-                        best_len = l;
-                        best_dist = pos - c;
-                        if best_len >= 128 || best_len == max_len {
-                            break;
-                        }
-                    }
-                }
-                cand = prev[c];
-                steps -= 1;
+        // 1-step lazy matching: if next byte offers a significantly longer match, emit literal first.
+        if best_len >= MIN_MATCH && best_len < 32 && pos + 1 + MIN_MATCH <= n {
+            let (next_len, _) = find_match(src, pos + 1, n, head, prev, 8);
+            if next_len >= best_len + 2 {
+                best_len = 0;
+                best_dist = 0;
             }
         }
 
@@ -104,7 +146,7 @@ pub fn try_encode_lz_hybrid(src: &[u8]) -> Option<Vec<u8>> {
                 lens.push(extra[1]);
             }
 
-            // Insert up to 3 interior positions into hash table for chain continuity (fast on long runs)
+            // Insert interior positions into hash table for chain continuity (fast on long runs)
             let insert_end = (pos + best_len).min(n.saturating_sub(4));
             let step_ins = if best_len > 32 { best_len / 4 } else { 1 };
             let mut p = pos + 1;
@@ -134,7 +176,7 @@ pub fn try_encode_lz_hybrid(src: &[u8]) -> Option<Vec<u8>> {
     }
 
     let total_len = 24 + flags.len() + lits.len() + lens.len() + dist_lo.len() + dist_hi.len();
-    if total_len * 100 >= src.len() * 78 {
+    if total_len * 100 >= src.len() * 82 {
         return None;
     }
 
@@ -249,8 +291,13 @@ mod tests {
             orig.extend_from_slice(&(i as u32).to_be_bytes());
             orig.extend_from_slice(&[0u8; 28]);
         }
-        let enc = try_encode_lz_hybrid(&orig).expect("Expected LZ-hybrid to shrink repetitive data");
-        assert!(enc.len() < orig.len() / 5, "Expected >5x pre-shrink, got {}", enc.len());
+        let enc =
+            try_encode_lz_hybrid(&orig).expect("Expected LZ-hybrid to shrink repetitive data");
+        assert!(
+            enc.len() < orig.len() / 5,
+            "Expected >5x pre-shrink, got {}",
+            enc.len()
+        );
         let dec = decode_lz_hybrid(&enc).expect("LZ-hybrid decode failed");
         assert_eq!(dec, orig);
     }

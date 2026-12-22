@@ -1,0 +1,85 @@
+name: GCNC Cross-Platform CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64 + x86 + ARM64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            extra_targets: "i686-pc-windows-msvc aarch64-pc-windows-msvc"
+            bin: target/x86_64-pc-windows-msvc/release/gcnc.exe
+          - name: Linux x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            extra_targets: ""
+            bin: target/x86_64-unknown-linux-gnu/release/gcnc
+          - name: macOS Apple Silicon + iOS staticlib
+            os: macos-latest
+            target: aarch64-apple-darwin
+            extra_targets: "x86_64-apple-darwin aarch64-apple-ios"
+            bin: target/aarch64-apple-darwin/release/gcnc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install extra Rust targets
+        if: matrix.extra_targets != ''
+        shell: bash
+        run: rustup target add ${{ matrix.extra_targets }}
+      - name: Run Rust unit tests (SIMD + scalar)
+        shell: bash
+        run: |
+          cargo test --release --locked
+          GCNC_SCALAR=1 cargo test --release --locked
+      - name: Build primary target
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Run CLI & C ABI integration tests
+        shell: bash
+        run: python3 tools/c_api_test.py ${{ matrix.bin }}
+      - name: Cross-compile extra targets
+        if: matrix.extra_targets != ''
+        shell: bash
+        run: |
+          for t in ${{ matrix.extra_targets }}; do
+            if [[ "$t" == *"-apple-ios" ]]; then
+              cargo build --release --locked --lib --target "$t"
+            else
+              cargo build --release --locked --target "$t"
+            fi
+          done
+
+  android:
+    name: Android 4-ABI + 16 KiB alignment
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - name: Build all Android ABIs and verify 16 KiB ELF alignment
+        run: python3 tools/build_android.py
+
+  wasm:
+    name: WebAssembly (WASI + SIMD128)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - name: Build library for wasm32-wasip1 (scalar & simd128)
+        run: |
+          cargo build --release --locked --lib --target wasm32-wasip1
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --release --locked --lib --target wasm32-wasip1

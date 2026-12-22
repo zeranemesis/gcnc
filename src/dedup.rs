@@ -8,7 +8,6 @@
 //! 100% pure integer, zero external crates, zero collision risk (full byte verification).
 
 use std::collections::HashMap;
-use std::thread;
 
 use crate::format::fnv1a_64;
 
@@ -39,7 +38,7 @@ const fn build_gear_table() -> [u64; 256] {
     tbl
 }
 
-static GEAR: [u64; 256] = build_gear_table();
+pub(crate) static GEAR: [u64; 256] = build_gear_table();
 
 /// Find the next content-defined chunk length inside `data`.
 #[inline]
@@ -91,7 +90,7 @@ pub struct DedupResult {
 /// then merges sequentially into the global dedup index (100% deterministic regardless of `threads`!).
 pub fn deduplicate_parallel(data: &[u8], threads: usize) -> DedupResult {
     const STRIPE_SIZE: usize = 16 * 1024 * 1024;
-    if data.len() < STRIPE_SIZE * 2 || threads <= 1 {
+    if data.len() < STRIPE_SIZE * 2 {
         return deduplicate(data);
     }
 
@@ -102,29 +101,19 @@ pub fn deduplicate_parallel(data: &[u8], threads: usize) -> DedupResult {
         .collect();
 
     // Compute `(abs_offset, cut_len, fnv1a_hash)` for every chunk in parallel across stripes
-    let stripe_cuts: Vec<Vec<(usize, usize, u64)>> = thread::scope(|s| {
-        let handles: Vec<_> = stripes
-            .iter()
-            .map(|&(base, slice)| {
-                s.spawn(move || {
-                    let mut cuts = Vec::with_capacity(slice.len() / NORM_CHUNK + 8);
-                    let mut pos = 0usize;
-                    while pos < slice.len() {
-                        let cut = next_cdc_cut(&slice[pos..]);
-                        let h = fnv1a_64(&slice[pos..pos + cut]);
-                        cuts.push((base + pos, cut, h));
-                        pos += cut;
-                    }
-                    cuts
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("fastcdc stripe worker panicked"))
-            .collect()
-    });
-
+    let stripe_cuts: Vec<Vec<(usize, usize, u64)>> =
+        crate::format::parallel_map(stripes.len(), threads, |i| {
+            let (base, slice) = stripes[i];
+            let mut cuts = Vec::with_capacity(slice.len() / NORM_CHUNK + 8);
+            let mut pos = 0usize;
+            while pos < slice.len() {
+                let cut = next_cdc_cut(&slice[pos..]);
+                let h = fnv1a_64(&slice[pos..pos + cut]);
+                cuts.push((base + pos, cut, h));
+                pos += cut;
+            }
+            cuts
+        });
     let mut unique_stream = Vec::with_capacity(data.len() / 2);
     let mut ops = Vec::with_capacity(data.len() / NORM_CHUNK + 16);
     let mut index: HashMap<(u64, u32), Vec<(u32, usize)>> = HashMap::new();
@@ -203,7 +192,11 @@ pub fn deduplicate(data: &[u8]) -> DedupResult {
 }
 
 /// Reconstruct the exact original byte stream from `unique_stream` and `ops`.
-pub fn reconstruct(unique_stream: &[u8], ops: &[DedupOp], expected_len: usize) -> Result<Vec<u8>, String> {
+pub fn reconstruct(
+    unique_stream: &[u8],
+    ops: &[DedupOp],
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(expected_len);
     let mut chunk_spans: Vec<(usize, usize)> = Vec::new();
     let mut u_pos = 0usize;
@@ -307,4 +300,15 @@ mod tests {
         let restored = reconstruct(&res.unique_stream, &ops2, stream.len()).unwrap();
         assert_eq!(restored, stream);
     }
+}
+
+#[test]
+fn stripes_do_not_depend_on_workers() {
+    let x: Vec<_> = (0..33554440u32)
+        .map(|i| (i.wrapping_mul(1234567) >> 19) as u8)
+        .collect();
+    let a = deduplicate_parallel(&x, 1);
+    let b = deduplicate_parallel(&x, 3);
+    assert_eq!(a.unique_stream, b.unique_stream);
+    assert_eq!(serialize_ops(&a.ops), serialize_ops(&b.ops));
 }

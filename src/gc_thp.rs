@@ -600,9 +600,8 @@ fn encode_thp_jpeg(
 }
 
 const BAND_OF_K: [usize; 64] = [
-    0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6,
-    6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7,
+    0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
 ];
 
 /// Fast deterministic integer DCT context coder with:
@@ -917,7 +916,8 @@ impl DctContextModel {
                 };
 
                 // Pick best among INTRA, MV(0,0), and best `±1` MV
-                let (chosen_mode, chosen_ref) = if mv0_cost + 2 < intra_cost && mv0_cost <= mv_cost {
+                let (chosen_mode, chosen_ref) = if mv0_cost + 2 < intra_cost && mv0_cost <= mv_cost
+                {
                     (1u8, Some(first_blk))
                 } else if mv_cost + 2 < intra_cost {
                     ((2 + best_mv_idx) as u8, Some(best_mv_ref))
@@ -971,8 +971,16 @@ impl DctContextModel {
             } else {
                 None
             };
-            let above_mcu = if my > 0 { Some((mcu - mcu_w) * b_per_mcu) } else { None };
-            let left_mcu = if mx > 0 { Some((mcu - 1) * b_per_mcu) } else { None };
+            let above_mcu = if my > 0 {
+                Some((mcu - mcu_w) * b_per_mcu)
+            } else {
+                None
+            };
+            let left_mcu = if mx > 0 {
+                Some((mcu - 1) * b_per_mcu)
+            } else {
+                None
+            };
 
             for lb in 0..b_per_mcu {
                 let comp = params.mcu_blocks[lb].0;
@@ -1156,8 +1164,16 @@ impl DctContextModel {
             } else {
                 None
             };
-            let above_mcu = if my > 0 { Some((mcu - mcu_w) * b_per_mcu) } else { None };
-            let left_mcu = if mx > 0 { Some((mcu - 1) * b_per_mcu) } else { None };
+            let above_mcu = if my > 0 {
+                Some((mcu - mcu_w) * b_per_mcu)
+            } else {
+                None
+            };
+            let left_mcu = if mx > 0 {
+                Some((mcu - 1) * b_per_mcu)
+            } else {
+                None
+            };
 
             for lb in 0..b_per_mcu {
                 let comp = params.mcu_blocks[lb].0;
@@ -1524,8 +1540,7 @@ pub fn decompress_thp_gop_with(
             if mpos + 4 > frame_meta.len() {
                 return Err("Truncated THP raw frame meta".to_string());
             }
-            let flen =
-                u32::from_le_bytes(frame_meta[mpos..mpos + 4].try_into().unwrap()) as usize;
+            let flen = u32::from_le_bytes(frame_meta[mpos..mpos + 4].try_into().unwrap()) as usize;
             mpos += 4;
             if rpos + flen > raw_blobs.len() {
                 return Err("Truncated THP raw blob slice".to_string());
@@ -1552,7 +1567,11 @@ pub struct ThpFilePartition {
 }
 
 /// Partition an entire `.thp` file into MJPEG video frames, contiguous ADPCM audio, and skeleton.
-pub fn partition_thp_file(disc: &[u8], file_offset: usize, file_size: usize) -> Option<ThpFilePartition> {
+pub fn partition_thp_file(
+    disc: &[u8],
+    file_offset: usize,
+    file_size: usize,
+) -> Option<ThpFilePartition> {
     if file_size < 48 || file_offset + file_size > disc.len() {
         return None;
     }
@@ -1585,7 +1604,11 @@ pub fn partition_thp_file(disc: &[u8], file_offset: usize, file_size: usize) -> 
     let mut fsize = first_frame_size;
 
     for _ in 0..num_frames {
-        if foff < cursor || foff + hdr_bytes > s.len() || fsize < hdr_bytes || foff + fsize > s.len() {
+        if foff < cursor
+            || foff + hdr_bytes > s.len()
+            || fsize < hdr_bytes
+            || foff + fsize > s.len()
+        {
             break;
         }
         let next_fsize = read_u32(foff);
@@ -1708,7 +1731,11 @@ mod tests {
             .expect("No THP found");
 
         let part = partition_thp_file(&data, thp.offset, thp.size).expect("THP partition failed");
-        let orig_vid_bytes: usize = part.frame_layout.iter().map(|&(_, vl, _, _)| vl as usize).sum();
+        let orig_vid_bytes: usize = part
+            .frame_layout
+            .iter()
+            .map(|&(_, vl, _, _)| vl as usize)
+            .sum();
 
         let t0 = Instant::now();
         let mut ws = ThpGopWorkspace::new();
@@ -1716,7 +1743,9 @@ mod tests {
         for g in part.frame_layout.chunks(GOP_SIZE) {
             let f_slices: Vec<&[u8]> = g
                 .iter()
-                .map(|&(vs, vl, _, _)| &data[thp.offset + vs as usize..thp.offset + vs as usize + vl as usize])
+                .map(|&(vs, vl, _, _)| {
+                    &data[thp.offset + vs as usize..thp.offset + vs as usize + vl as usize]
+                })
                 .collect();
             gops.push(compress_thp_gop_with(&mut ws, &f_slices));
         }
@@ -1726,7 +1755,8 @@ mod tests {
         let t1 = Instant::now();
         let mut decoded_frames = Vec::with_capacity(part.frame_layout.len());
         for gop in &gops {
-            decoded_frames.extend(decompress_thp_gop_with(&mut ws, gop).expect("THP GOP decode failed"));
+            decoded_frames
+                .extend(decompress_thp_gop_with(&mut ws, gop).expect("THP GOP decode failed"));
         }
         let dt_d = t1.elapsed().as_secs_f64();
 

@@ -1,12 +1,23 @@
 [package]
 name = "gcnc"
-version = "0.8.0"
+version = "0.23.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/zeranemesis/gcnc"
-description = "Deterministic from-scratch pure-integer neural file compressor specialized for Nintendo GameCube discs"
+description = "Deterministic from-scratch pure-integer neural file compressor for GameCube, 3DS, CIA and NDS images"
+
+[lib]
+name = "gcnc_core"
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
+
+[dependencies]
+sha2 = "0.10"
+tempfile = "3.27.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3.0"

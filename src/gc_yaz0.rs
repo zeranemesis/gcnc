@@ -186,6 +186,12 @@ impl NintendoYaz0Matcher {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.head.fill(-1);
+        self.prev.fill(-1);
+        self.cached_match = None;
+    }
+
     #[inline(always)]
     fn hash3(raw: &[u8], pos: usize) -> usize {
         (((raw[pos] as usize) << 10) ^ ((raw[pos + 1] as usize) << 5) ^ (raw[pos + 2] as usize))
@@ -206,23 +212,64 @@ impl NintendoYaz0Matcher {
             return (0, 0);
         }
         let max_len = (raw.len() - pos).min(273);
-        let min_pos = pos.saturating_sub(WINDOW_SIZE) as i32;
-        let h = Self::hash3(raw, pos);
-
-        let mut cand = self.head[h];
-        let mut best_len = 2usize;
-        let mut best_pos = 0usize;
-        let mut chain_limit = 512usize;
-
+        let min_pos_u = pos.saturating_sub(WINDOW_SIZE);
+        let min_pos = min_pos_u as i32;
         let b0 = raw[pos];
         let b1 = raw[pos + 1];
         let b2 = raw[pos + 2];
 
+        // O(1) oldest-match fast-path: Nintendo's yaz0enc searches forward from `min_pos`,
+        // so if `min_pos` itself achieves `max_len` (dominant on zero/padding runs),
+        // no candidate can possibly beat `(min_pos, max_len)` — zero hash-chain walk!
+        if min_pos_u < pos
+            && raw[min_pos_u] == b0
+            && raw[min_pos_u + 1] == b1
+            && raw[min_pos_u + 2] == b2
+        {
+            let mut l = 3usize;
+            while l + 8 <= max_len {
+                let w1 =
+                    u64::from_le_bytes(raw[min_pos_u + l..min_pos_u + l + 8].try_into().unwrap());
+                let w2 = u64::from_le_bytes(raw[pos + l..pos + l + 8].try_into().unwrap());
+                let diff = w1 ^ w2;
+                if diff != 0 {
+                    l += (diff.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                l += 8;
+            }
+            while l < max_len && raw[min_pos_u + l] == raw[pos + l] {
+                l += 1;
+            }
+            if l == max_len {
+                return ((pos - min_pos_u) as u16, max_len as u16);
+            }
+        }
+
+        let h = Self::hash3(raw, pos);
+        let mut cand = self.head[h];
+        let mut best_len = 2usize;
+        let mut best_pos = 0usize;
+        let mut chain_limit = 256usize;
+
         while cand >= min_pos && chain_limit > 0 {
             let c = cand as usize;
             if c < pos && raw[c] == b0 && raw[c + 1] == b1 && raw[c + 2] == b2 {
-                if best_len < 3 || raw[c + best_len - 1] == raw[pos + best_len - 1] {
+                if best_len < 3
+                    || (raw[c + best_len - 1] == raw[pos + best_len - 1]
+                        && raw[c + (best_len >> 1)] == raw[pos + (best_len >> 1)])
+                {
                     let mut l = 3usize;
+                    while l + 8 <= max_len {
+                        let w1 = u64::from_le_bytes(raw[c + l..c + l + 8].try_into().unwrap());
+                        let w2 = u64::from_le_bytes(raw[pos + l..pos + l + 8].try_into().unwrap());
+                        let diff = w1 ^ w2;
+                        if diff != 0 {
+                            l += (diff.trailing_zeros() >> 3) as usize;
+                            break;
+                        }
+                        l += 8;
+                    }
                     while l < max_len && raw[c + l] == raw[pos + l] {
                         l += 1;
                     }
@@ -256,7 +303,7 @@ impl NintendoYaz0Matcher {
         if l1 < 3 {
             return Yaz0Token::Literal;
         }
-        if pos + 1 < raw.len() {
+        if l1 < 272 && pos + 1 < raw.len() {
             let saved_head = if pos + 3 <= raw.len() {
                 let h = Self::hash3(raw, pos);
                 let old = self.head[h];
@@ -315,8 +362,17 @@ fn read_varint(src: &[u8], pos: &mut usize) -> Result<u32, String> {
 /// Encode the sparse token residual patch between `NintendoYaz0Matcher` and `parsed.tokens`.
 /// Format: sequence of `(skip_run: varint, override_tag: u8, [dist_lo, dist_hi, len_minus_3])`.
 pub fn encode_token_patch(raw: &[u8], tokens: &[Yaz0Token]) -> Vec<u8> {
-    let mut patch = Vec::new();
     let mut matcher = NintendoYaz0Matcher::new();
+    encode_token_patch_with(&mut matcher, raw, tokens)
+}
+
+pub fn encode_token_patch_with(
+    matcher: &mut NintendoYaz0Matcher,
+    raw: &[u8],
+    tokens: &[Yaz0Token],
+) -> Vec<u8> {
+    let mut patch = Vec::new();
+    matcher.reset();
     let mut rpos = 0usize;
     let mut skip_run = 0u32;
 
@@ -339,7 +395,11 @@ pub fn encode_token_patch(raw: &[u8], tokens: &[Yaz0Token]) -> Vec<u8> {
                     patch.push(tag);
                     patch.push((d & 0xFF) as u8);
                     patch.push(((d >> 8) & 0x0F) as u8);
-                    let len_byte = if is_3b { (len - 18) as u8 } else { (len - 3) as u8 };
+                    let len_byte = if is_3b {
+                        (len - 18) as u8
+                    } else {
+                        (len - 3) as u8
+                    };
                     patch.push(len_byte);
                 }
             }
@@ -367,6 +427,17 @@ pub fn reconstruct_yaz0_from_patch(
     tail: &[u8],
 ) -> Result<Vec<u8>, String> {
     let mut matcher = NintendoYaz0Matcher::new();
+    reconstruct_yaz0_from_patch_with(&mut matcher, raw, reserved8, patch, tail)
+}
+
+pub fn reconstruct_yaz0_from_patch_with(
+    matcher: &mut NintendoYaz0Matcher,
+    raw: &[u8],
+    reserved8: &[u8; 8],
+    patch: &[u8],
+    tail: &[u8],
+) -> Result<Vec<u8>, String> {
+    matcher.reset();
     let mut tokens = Vec::with_capacity(raw.len() / 2);
     let mut rpos = 0usize;
     let mut ppos = 0usize;
@@ -460,9 +531,13 @@ mod tests {
             }
             if let Some(parsed) = parse_yaz0(slice) {
                 let patch = encode_token_patch(&parsed.raw, &parsed.tokens);
-                let restored =
-                    reconstruct_yaz0_from_patch(&parsed.raw, &parsed.reserved8, &patch, &parsed.tail)
-                        .expect("Yaz0 patch reconstruct failed");
+                let restored = reconstruct_yaz0_from_patch(
+                    &parsed.raw,
+                    &parsed.reserved8,
+                    &patch,
+                    &parsed.tail,
+                )
+                .expect("Yaz0 patch reconstruct failed");
                 assert_eq!(restored, slice, "Bit-exact mismatch on {}", f.path);
                 total_szs += slice.len();
                 total_patch += patch.len();

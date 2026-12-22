@@ -49,7 +49,7 @@ const fn build_sigmoid_lut() -> [u16; SIGMOID_LUT_LEN] {
         let x_q24 = (i as u64) << 16;
         let e_neg_x = exp_neg_q24(x_q24); // in Q24
         let denom = (1u64 << 24) + e_neg_x; // (1 + exp(-x)) in Q24
-        // p = round(4096 * 2^24 / denom)
+                                            // p = round(4096 * 2^24 / denom)
         let num = (4096u128 << 24) + (denom as u128 / 2);
         let mut p = (num / (denom as u128)) as u16;
         if p < 2048 {
@@ -64,7 +64,20 @@ const fn build_sigmoid_lut() -> [u16; SIGMOID_LUT_LEN] {
     lut
 }
 
-static SIGMOID_LUT: [u16; SIGMOID_LUT_LEN] = build_sigmoid_lut();
+// Mirror the original positive half once at compile time. Both signs then
+// use the same saturating lookup in every bit of every neural profile.
+const MID: usize = SIGMOID_MAX_X as usize;
+static SIGNED_SIGMOID: [u16; 2 * MID + 1] = {
+    let half = build_sigmoid_lut();
+    let mut table = [0; 2 * MID + 1];
+    let mut i = 0;
+    while i <= MID {
+        table[MID - i] = 4096 - half[i];
+        table[MID + i] = half[i];
+        i += 1;
+    }
+    table
+};
 
 /// Build the compile-time inverse sigmoid (stretch / logit) LUT for `p in 0..=4096`.
 /// Maps `p in [1, 4095]` to `x_q8 in [-2048, +2048]` such that `sigmoid_q12(x_q8) ~= p`.
@@ -101,22 +114,8 @@ static STRETCH_LUT: [i16; 4097] = build_stretch_lut();
 /// Deterministic integer sigmoid: `x_q8` (Q8 fixed-point) -> `p` in `1..=4095` (Q12).
 #[inline(always)]
 pub fn sigmoid_q12(x_q8: i32) -> u32 {
-    if x_q8 >= 0 {
-        let idx = if x_q8 >= SIGMOID_MAX_X {
-            SIGMOID_MAX_X as usize
-        } else {
-            x_q8 as usize
-        };
-        SIGMOID_LUT[idx] as u32
-    } else {
-        let neg = -x_q8;
-        let idx = if neg >= SIGMOID_MAX_X {
-            SIGMOID_MAX_X as usize
-        } else {
-            neg as usize
-        };
-        (4096 - SIGMOID_LUT[idx] as u32).max(1)
-    }
+    let index = x_q8.clamp(-SIGMOID_MAX_X, SIGMOID_MAX_X) + SIGMOID_MAX_X;
+    SIGNED_SIGMOID[index as usize] as u32
 }
 
 /// Deterministic integer `tanh`: `x_q8` (Q8) -> `y_q12` in `[-4094, +4094]` (Q12).
@@ -178,5 +177,14 @@ mod tests {
         assert_eq!(tanh_q12(-256), -tanh_q12(256));
         assert_eq!(stretch_q8(2048), 0);
         assert_eq!(stretch_q8(1000), -stretch_q8(3096));
+    }
+}
+
+#[test]
+fn signed_matches_legacy() {
+    let half = build_sigmoid_lut();
+    for x in (-32768i32..=32767).chain([i32::MIN, i32::MAX]) {
+        let v = half[(x.unsigned_abs() as usize).min(MID)] as u32;
+        assert_eq!(sigmoid_q12(x), if x < 0 { (4096 - v).max(1) } else { v });
     }
 }

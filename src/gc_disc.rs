@@ -52,7 +52,10 @@ pub fn parse_header(data: &[u8]) -> Result<GcDiscHeader, String> {
     let disc_version = data[0x07];
 
     let title_bytes = &data[0x20..0x400];
-    let title_end = title_bytes.iter().position(|&b| b == 0).unwrap_or(title_bytes.len());
+    let title_end = title_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(title_bytes.len());
     let title = String::from_utf8_lossy(&title_bytes[..title_end]).into_owned();
 
     let dol_offset = read_be_u32(data, 0x0420) as usize;
@@ -250,11 +253,28 @@ mod tests {
         }
 
         println!("=== THP VIDEO BREAKDOWN ({thp_files} files, {thp_frames} frames) ===");
-        println!("  Total THP:      {:.2} MiB", thp_total_bytes as f64 / 1048576.0);
-        println!("  MJPEG video:    {:.2} MiB ({:.1}%)", thp_video_bytes as f64 / 1048576.0, thp_video_bytes as f64 * 100.0 / thp_total_bytes.max(1) as f64);
-        println!("  THP ADPCM aud:  {:.2} MiB ({:.1}%)", thp_audio_bytes as f64 / 1048576.0, thp_audio_bytes as f64 * 100.0 / thp_total_bytes.max(1) as f64);
-        println!("  Headers/pad:    {:.2} MiB", (thp_total_bytes.saturating_sub(thp_video_bytes + thp_audio_bytes)) as f64 / 1048576.0);
-        println!("  JPEG FF00 pad:  {:.2} MiB (pure byte-stuffing)", thp_ff00_count as f64 / 1048576.0);
+        println!(
+            "  Total THP:      {:.2} MiB",
+            thp_total_bytes as f64 / 1048576.0
+        );
+        println!(
+            "  MJPEG video:    {:.2} MiB ({:.1}%)",
+            thp_video_bytes as f64 / 1048576.0,
+            thp_video_bytes as f64 * 100.0 / thp_total_bytes.max(1) as f64
+        );
+        println!(
+            "  THP ADPCM aud:  {:.2} MiB ({:.1}%)",
+            thp_audio_bytes as f64 / 1048576.0,
+            thp_audio_bytes as f64 * 100.0 / thp_total_bytes.max(1) as f64
+        );
+        println!(
+            "  Headers/pad:    {:.2} MiB",
+            (thp_total_bytes.saturating_sub(thp_video_bytes + thp_audio_bytes)) as f64 / 1048576.0
+        );
+        println!(
+            "  JPEG FF00 pad:  {:.2} MiB (pure byte-stuffing)",
+            thp_ff00_count as f64 / 1048576.0
+        );
 
         // 2. Measure exact timing of Stage 0, Stage 1, Stage 2 (without running Stage 3)
         let t0 = Instant::now();
@@ -264,7 +284,11 @@ mod tests {
         let mut spans = Vec::new();
         let mut last_end = 0usize;
         for f in &files {
-            if f.size >= 256 && f.offset >= last_end && f.offset + f.size <= data.len() && &data[f.offset..f.offset + 4] == YAZ0_MAGIC {
+            if f.size >= 256
+                && f.offset >= last_end
+                && f.offset + f.size <= data.len()
+                && &data[f.offset..f.offset + 4] == YAZ0_MAGIC
+            {
                 if let Some(p) = parse_yaz0(&data[f.offset..f.offset + f.size]) {
                     let patch = encode_token_patch(&p.raw, &p.tokens);
                     yaz0_patch += patch.len() + p.tail.len();
@@ -332,11 +356,29 @@ mod tests {
         }
 
         println!("\n=== TIMING & WORKLOAD BREAKDOWN ===");
-        println!("  Stage 0 (1T Yaz0 unpack+patch, {yaz0_count} files): {:.2}s (patch {:.2} MiB)", dt0, yaz0_patch as f64 / 1048576.0);
-        println!("  Stage 1 (1T LFG scan, {lfg} blocks):                {:.2}s", dt1);
-        println!("  Stage 2 (1T FastCDC on Yaz0 raw {:.2} MiB -> {:.2} MiB): {:.2}s", yaz0_raw.len() as f64 / 1048576.0, d_yaz.unique_stream.len() as f64 / 1048576.0, dt2_yaz);
-        println!("  THP H0 buckets [<5, 5-6, 6-7, 7-7.4, 7.4-7.65, >=7.65]: {:?}", thp_h0_buckets);
-        println!("  THP chunks sent to neural engine: {:.2} MiB", thp_nonskip_bytes as f64 / 1048576.0);
+        println!(
+            "  Stage 0 (1T Yaz0 unpack+patch, {yaz0_count} files): {:.2}s (patch {:.2} MiB)",
+            dt0,
+            yaz0_patch as f64 / 1048576.0
+        );
+        println!(
+            "  Stage 1 (1T LFG scan, {lfg} blocks):                {:.2}s",
+            dt1
+        );
+        println!(
+            "  Stage 2 (1T FastCDC on Yaz0 raw {:.2} MiB -> {:.2} MiB): {:.2}s",
+            yaz0_raw.len() as f64 / 1048576.0,
+            d_yaz.unique_stream.len() as f64 / 1048576.0,
+            dt2_yaz
+        );
+        println!(
+            "  THP H0 buckets [<5, 5-6, 6-7, 7-7.4, 7.4-7.65, >=7.65]: {:?}",
+            thp_h0_buckets
+        );
+        println!(
+            "  THP chunks sent to neural engine: {:.2} MiB",
+            thp_nonskip_bytes as f64 / 1048576.0
+        );
         println!("  Unique .szs chunks: {szs_neural_chunks} neural, {szs_skip_chunks} fast-skipped ({:.2} MiB total)", d_yaz.unique_stream.len() as f64 / 1048576.0);
     }
 
@@ -365,7 +407,10 @@ mod tests {
             let vid_sz = read_be_u32(s, foff + 8) as usize;
             let vid_start = foff + if has_audio { 16 } else { 12 };
             let vid = &s[vid_start..vid_start + vid_sz];
-            println!("THP file: {} ({num_frames} frames, first frame size={fsize}, vid_sz={vid_sz})", f.path);
+            println!(
+                "THP file: {} ({num_frames} frames, first frame size={fsize}, vid_sz={vid_sz})",
+                f.path
+            );
 
             // Parse JPEG markers up to SOS (0xFF 0xDA)
             let mut p = 0usize;
@@ -401,11 +446,21 @@ mod tests {
                 }
                 p += seg_len;
                 if marker == 0xDA {
-                    println!("  SOS scan starts at {p:#x}, remaining={} bytes, last 8 bytes: {:02x?}", vid.len() - p, &vid[vid.len().saturating_sub(8)..]);
+                    println!(
+                        "  SOS scan starts at {p:#x}, remaining={} bytes, last 8 bytes: {:02x?}",
+                        vid.len() - p,
+                        &vid[vid.len().saturating_sub(8)..]
+                    );
                     let scan = &vid[p..vid.len().saturating_sub(2)];
                     let ff_total = scan.iter().filter(|&&b| b == 0xFF).count();
-                    let ff00 = scan.windows(2).filter(|w| w[0] == 0xFF && w[1] == 0x00).count();
-                    let ffd9 = scan.windows(2).filter(|w| w[0] == 0xFF && w[1] == 0xD9).count();
+                    let ff00 = scan
+                        .windows(2)
+                        .filter(|w| w[0] == 0xFF && w[1] == 0x00)
+                        .count();
+                    let ffd9 = scan
+                        .windows(2)
+                        .filter(|w| w[0] == 0xFF && w[1] == 0xD9)
+                        .count();
                     println!("  Scan stats: FF_total={ff_total}, FF00={ff00}, FFD9_inside={ffd9}");
                     break;
                 }

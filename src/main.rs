@@ -1,43 +1,46 @@
-mod asset_filter;
-mod coder;
-mod dedup;
-mod fixed;
-mod format;
-mod gc_disc;
-mod gc_lfg;
-mod gc_thp;
-mod gc_yaz0;
-mod lz_hybrid;
-mod model;
-mod ppc_filter;
-
+use gcnc_core::{archive, collection, default_threads, gc_disc, gc_lfg, reader};
 use std::env;
 use std::fs;
 use std::process;
-use std::thread;
+
 use std::time::Instant;
 
-use crate::format::{
+use gcnc_core::format::{
     compress_bytes_with_stats, decompress_bytes, fnv1a_64, CompressStats, DEFAULT_CHUNK_SIZE,
 };
 
-fn default_threads() -> usize {
-    thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-}
-
 fn print_usage() {
-    eprintln!("gcnc v0.8.0 - Deterministic from-scratch neural compressor for GameCube");
+    eprintln!(
+        "gcnc v{} - Deterministic pure-integer neural compressor (PC / Android / GC / 3DS / CIA / NDS)",
+        env!("CARGO_PKG_VERSION")
+    );
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  gcnc compress <input> <output.gcnc> [chunk_kb] [threads]");
+    eprintln!("  gcnc <game1> [game2 ...]                               (1-click automatic 100% pure-neural GC12 -> <game1>.gcnc)");
+    eprintln!("  gcnc auto|compact|hybrid|cuda <input> <output.gcnc> [threads]");
+    eprintln!("  gcnc ncm <output.gcnc> <threads> <game1> [game2 ...]   (100% pure-integer NCM + automatic Yaz0/LZ11/LZ10/zlib/LFG extraction)");
+    eprintln!("  gcnc best|smart|portable|neural|expert|archive|vision|motion|motion2|motion3|assets|shared <output.gcnc> <threads> <game1> [game2 ...]");
+    eprintln!("  gcnc library <output.gcnc> <threads> <game1> <game2> ...");
+    eprintln!("  gcnc list [--json] <library.gcnc>");
+    eprintln!("  gcnc extract <library.gcnc> <output> <game_id> [threads]");
+    eprintln!("  gcnc compress|play <input> <output.gcnc> [chunk_kb] [threads] [frame_MiB]");
     eprintln!("  gcnc decompress <input.gcnc> <output> [threads]");
+    eprintln!("  gcnc read <input.gcnc> <output> <offset> <length> [threads] [game_id]");
+    eprintln!("  gcnc groups <game1> <game2> ...");
+    eprintln!("  gcnc protect-strong <archive> <output.gcr>");
+    eprintln!("  gcnc protect <archive> <output.gcr>");
+    eprintln!("  gcnc repair <archive> <input.gcr> <new.gcnc>");
+    eprintln!("  gcnc verify <archive> [expected_archive_sha256]");
+    eprintln!("  gcnc latency <input.gcnc> [game_id]");
     eprintln!("  gcnc bench <input> [chunk_kb] [threads]");
     eprintln!("  gcnc inspect <disc.iso>");
 }
 
 fn print_stage_stats(st: &CompressStats) {
+    println!(
+        "MLP / linear / pooled / ARM / fast = {:?}, CTR transforms {}",
+        st.profiles, st.ctr_chunks
+    );
     if st.thp_frames > 0 {
         println!(
             "Stage 0B (THP):   {} MJPEG frames losslessly recoded ({:.2} MiB -> {:.2} MiB, -{:.2} MiB saved!)",
@@ -87,110 +90,119 @@ fn print_stage_stats(st: &CompressStats) {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        process::exit(1);
+    }
+    // 1-click / drag-and-drop automatic mode: `gcnc <game1> [game2 ...]` -> `<game1>.gcnc` in 100% pure-neural GC12!
+    let known_cmd = matches!(
+        args[1].as_str(),
+        "auto"
+            | "compact"
+            | "hybrid"
+            | "cuda"
+            | "ncm"
+            | "best"
+            | "smart"
+            | "portable"
+            | "neural"
+            | "expert"
+            | "archive"
+            | "vision"
+            | "motion"
+            | "motion2"
+            | "motion3"
+            | "assets"
+            | "shared"
+            | "library"
+            | "list"
+            | "extract"
+            | "compress"
+            | "play"
+            | "decompress"
+            | "read"
+            | "groups"
+            | "protect-strong"
+            | "protect"
+            | "repair"
+            | "verify"
+            | "latency"
+            | "bench"
+            | "inspect"
+    );
+    if !known_cmd && std::path::Path::new(&args[1]).is_file() {
+        let out = format!("{}.gcnc", args[1]);
+        let mut synth = vec![
+            args[0].clone(),
+            "ncm".into(),
+            out,
+            default_threads().to_string(),
+        ];
+        synth.extend_from_slice(&args[1..]);
+        if let Err(e) = collection::run(&synth) {
+            eprintln!("Error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
     if args.len() < 3 {
         print_usage();
         process::exit(1);
     }
 
     match args[1].as_str() {
-        "compress" => {
-            if args.len() < 4 {
-                print_usage();
+        "groups" => {
+            if let Err(e) = gcnc_core::grouping::groups(&args[2..]) {
+                eprintln!("Error: {e}");
                 process::exit(1);
             }
-            let input_path = &args[2];
-            let output_path = &args[3];
-            let chunk_size = args
-                .get(4)
-                .and_then(|s| s.parse::<usize>().ok())
-                .map(|kb| kb * 1024)
-                .unwrap_or(DEFAULT_CHUNK_SIZE);
-            let threads = args
-                .get(5)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or_else(default_threads);
-
-            let data = fs::read(input_path).unwrap_or_else(|e| {
-                eprintln!("Failed to read {input_path}: {e}");
-                process::exit(1);
-            });
-
-            let t0 = Instant::now();
-            let (compressed, stats) = compress_bytes_with_stats(&data, chunk_size, threads);
-            let dt = t0.elapsed().as_secs_f64();
-
-            fs::write(output_path, &compressed).unwrap_or_else(|e| {
-                eprintln!("Failed to write {output_path}: {e}");
-                process::exit(1);
-            });
-
-            let ratio = if data.is_empty() {
-                100.0
-            } else {
-                (compressed.len() as f64 / data.len() as f64) * 100.0
-            };
-            let mb_s = (data.len() as f64 / (1024.0 * 1024.0)) / dt.max(1e-9);
-            print_stage_stats(&stats);
-            println!(
-                "Compressed {} -> {} bytes ({:.2}%) in {:.2}s ({:.2} MB/s, {} threads)",
-                data.len(),
-                compressed.len(),
-                ratio,
-                dt,
-                mb_s,
-                threads
-            );
         }
-        "decompress" => {
-            if args.len() < 4 {
-                print_usage();
+        "protect" | "protect-strong" | "repair" => {
+            if let Err(e) = gcnc_core::recovery::run(&args) {
+                eprintln!("Recovery failed: {e}");
                 process::exit(1);
             }
-            let input_path = &args[2];
-            let output_path = &args[3];
-            let threads = args
-                .get(4)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or_else(default_threads);
-
-            let archive = fs::read(input_path).unwrap_or_else(|e| {
-                eprintln!("Failed to read {input_path}: {e}");
+        }
+        "verify" => {
+            if let Err(e) = gcnc_core::integrity::verify(&args[2], args.get(3).map(String::as_str))
+            {
+                eprintln!("Verification failed: {e}");
                 process::exit(1);
-            });
-
-            let t0 = Instant::now();
-            let restored = decompress_bytes(&archive, threads).unwrap_or_else(|e| {
-                eprintln!("Decompression failed: {e}");
+            }
+        }
+        "latency" => {
+            if let Err(e) = reader::bench(&args) {
+                eprintln!("Error: {e}");
                 process::exit(1);
-            });
-            let dt = t0.elapsed().as_secs_f64();
-
-            fs::write(output_path, &restored).unwrap_or_else(|e| {
-                eprintln!("Failed to write {output_path}: {e}");
+            }
+        }
+        "cuda" | "auto" | "compact" | "hybrid" | "library" | "ncm" | "best" | "smart"
+        | "shared" | "assets" | "motion3" | "motion2" | "motion" | "vision" | "archive"
+        | "expert" | "neural" | "portable" | "list" => {
+            if let Err(e) = collection::run(&args) {
+                eprintln!("Error: {e}");
                 process::exit(1);
-            });
-
-            let mb_s = (restored.len() as f64 / (1024.0 * 1024.0)) / dt.max(1e-9);
-            println!(
-                "Decompressed {} -> {} bytes in {:.2}s ({:.2} MB/s, {} threads) [CHECKSUM OK]",
-                archive.len(),
-                restored.len(),
-                dt,
-                mb_s,
-                threads
-            );
+            }
+        }
+        "extract" | "compress" | "play" | "read" | "decompress" => {
+            if let Err(e) = archive::run(&args) {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
         }
         "bench" => {
             let input_path = &args[2];
             let chunk_size = args
                 .get(3)
                 .and_then(|s| s.parse::<usize>().ok())
+                .filter(|kb| (4..=4096).contains(kb))
                 .map(|kb| kb * 1024)
                 .unwrap_or(DEFAULT_CHUNK_SIZE);
             let threads = args
                 .get(4)
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or_else(default_threads);
+                .unwrap_or_else(default_threads)
+                .clamp(1, 256);
 
             let data = fs::read(input_path).unwrap_or_else(|e| {
                 eprintln!("Failed to read {input_path}: {e}");
@@ -224,14 +236,14 @@ fn main() {
                 savings
             );
             println!(
-                "Compress:   {:.2}s ({:.2} MB/s, {} threads, chunk {} KiB)",
+                "Compress:   {:.2}s ({:.2} MiB/s, {} threads, chunk {} KiB)",
                 dt_c,
                 mb / dt_c.max(1e-9),
                 threads,
                 chunk_size / 1024
             );
             println!(
-                "Decompress: {:.2}s ({:.2} MB/s, {} threads)",
+                "Decompress: {:.2}s ({:.2} MiB/s, {} threads)",
                 dt_d,
                 mb / dt_d.max(1e-9),
                 threads
@@ -254,7 +266,11 @@ fn main() {
             });
             println!("Game ID:    {}{}", hdr.game_id, hdr.maker_code);
             println!("Title:      {}", hdr.title);
-            println!("Disc size:  {} bytes ({:.2} MiB)", data.len(), data.len() as f64 / 1048576.0);
+            println!(
+                "Disc size:  {} bytes ({:.2} MiB)",
+                data.len(),
+                data.len() as f64 / 1048576.0
+            );
             println!("DOL offset: {:#x}", hdr.dol_offset);
             if let Some(dol) = gc_disc::parse_dol(&data, hdr.dol_offset) {
                 println!(
@@ -264,7 +280,10 @@ fn main() {
                     dol.data_sections.len()
                 );
             }
-            println!("FST offset: {:#x} (size {} bytes)", hdr.fst_offset, hdr.fst_size);
+            println!(
+                "FST offset: {:#x} (size {} bytes)",
+                hdr.fst_offset, hdr.fst_size
+            );
 
             let files = gc_disc::parse_fst(&data, &hdr).unwrap_or_else(|e| {
                 eprintln!("{e}");
@@ -295,26 +314,49 @@ fn main() {
                 let e = by_ext.entry(ext).or_insert((0, 0));
                 e.0 += 1;
                 e.1 += f.size;
-                if f.size >= 4 && f.offset + 4 <= data.len() && &data[f.offset..f.offset + 4] == b"Yaz0" {
+                if f.size >= 4
+                    && f.offset + 4 <= data.len()
+                    && &data[f.offset..f.offset + 4] == b"Yaz0"
+                {
                     yaz0_count += 1;
                     yaz0_bytes += f.size;
                 }
             }
             let mut ext_vec: Vec<_> = by_ext.into_iter().collect();
-            ext_vec.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            ext_vec.sort_by_key(|a| std::cmp::Reverse(a.1 .1));
             println!("\nTop file types:");
             for (ext, (cnt, sz)) in ext_vec.iter().take(12) {
-                println!("  .{:<8} {:>5} files  {:>10} bytes ({:.2} MiB)", ext, cnt, sz, *sz as f64 / 1048576.0);
+                println!(
+                    "  .{:<8} {:>5} files  {:>10} bytes ({:.2} MiB)",
+                    ext,
+                    cnt,
+                    sz,
+                    *sz as f64 / 1048576.0
+                );
             }
-            println!("Yaz0 compressed files: {} files, {} bytes ({:.2} MiB)", yaz0_count, yaz0_bytes, yaz0_bytes as f64 / 1048576.0);
+            println!(
+                "Yaz0 compressed files: {} files, {} bytes ({:.2} MiB)",
+                yaz0_count,
+                yaz0_bytes,
+                yaz0_bytes as f64 / 1048576.0
+            );
             println!("\nFST listing (first 16):");
             for f in files.iter().take(16) {
                 let magic = if f.offset + 4 <= data.len() {
-                    format!("{:02x}{:02x}{:02x}{:02x}", data[f.offset], data[f.offset+1], data[f.offset+2], data[f.offset+3])
+                    format!(
+                        "{:02x}{:02x}{:02x}{:02x}",
+                        data[f.offset],
+                        data[f.offset + 1],
+                        data[f.offset + 2],
+                        data[f.offset + 3]
+                    )
                 } else {
                     "----".to_string()
                 };
-                println!("  {:#010x} {:>10} bytes [magic {}] {}", f.offset, f.size, magic, f.path);
+                println!(
+                    "  {:#010x} {:>10} bytes [magic {}] {}",
+                    f.offset, f.size, magic, f.path
+                );
             }
 
             // Deduplication analysis on non-LFG 4 KiB blocks (and 1 KiB blocks)
@@ -365,7 +407,12 @@ fn main() {
             if data.len() > prev_end && data.len() - prev_end > max_gap.1 {
                 max_gap = (prev_end, data.len() - prev_end);
             }
-            println!("\nLargest unused gap: offset {:#x}, size {} bytes ({:.2} MiB)", max_gap.0, max_gap.1, max_gap.1 as f64 / 1048576.0);
+            println!(
+                "\nLargest unused gap: offset {:#x}, size {} bytes ({:.2} MiB)",
+                max_gap.0,
+                max_gap.1,
+                max_gap.1 as f64 / 1048576.0
+            );
 
             // Check LFG recurrence at 32 KiB-aligned boundary inside largest gap
             let aligned = (max_gap.0 + 0x7FFF) & !0x7FFF;
@@ -390,7 +437,13 @@ fn main() {
                 let zero_bytes = sample.iter().filter(|&&b| b == 0).count();
                 println!(
                     "Gap probe @ {:#x}: zero_bytes={}/{}, LFG(521,489)={}/{}, LFG(521,32)={}/{}",
-                    aligned, zero_bytes, sample.len(), match_489, total, match_32, total
+                    aligned,
+                    zero_bytes,
+                    sample.len(),
+                    match_489,
+                    total,
+                    match_32,
+                    total
                 );
                 print!("First 32 bytes @ {:#x}: ", aligned);
                 for b in &sample[..32] {
