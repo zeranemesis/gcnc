@@ -691,10 +691,99 @@ fn streak_bucket(s: usize) -> usize {
     ((usize::BITS - s.leading_zeros()) as usize).min(7)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sound
+// ---------------------------------------------------------------------------------------------
+
+/// What a block holds. Sound replaces the contexts that only help other data, so the speed is
+/// the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Plain,
+    /// 4-bit IMA ADPCM, one stream of nibbles, high first (the caller swaps them for the DS).
+    Ima,
+    /// GameCube DSP ADPCM: frames of 8 bytes, the first one holds predictor and scale. The block
+    /// starts `phase` bytes into a frame.
+    Dsp { phase: u8 },
+}
+
+/// Bytes in a DSP frame.
+const FRAME: usize = 8;
+const TAPS: usize = 32;
+
+/// Quantizer steps of IMA ADPCM, growing by about 10% each.
+static STEPS: [i32; 89] = {
+    let mut t = [0i32; 89];
+    // 7 * 1.1^i in Q16.
+    let mut v: u64 = 7 << 16;
+    let mut i = 0;
+    while i < 89 {
+        t[i] = (v >> 16) as i32;
+        v = v * 11 / 10;
+        i += 1;
+    }
+    t
+};
+
+/// Tracks the decoder of an IMA stream, and predicts the next change with a tiny linear filter
+/// trained as it goes. A wrong start does not matter: only ratios to the step are used, and the
+/// step synchronizes itself in silence.
+#[derive(Default)]
+#[repr(align(32))]
+struct Wave {
+    index: i32,
+    /// Last changes, newest first.
+    past: [i16; TAPS],
+    taps: [i16; TAPS],
+    guess: i32,
+    /// Contexts of the next nibble: expected value in eighths of a step, last nibble.
+    expect: i32,
+    last: u32,
+    before: u32,
+}
+
+impl Wave {
+    #[inline(always)]
+    fn push(&mut self, nibble: u32) {
+        let m = (nibble & 7) as i32;
+        let step = STEPS[self.index as usize];
+        let size = (step * (2 * m + 1)) >> 3;
+        let change = if nibble & 8 != 0 { -size } else { size };
+        // Sign-sign LMS: no scale to track, and only small integers.
+        let turn = (change - self.guess).signum() as i16 * WAVE_RATE;
+        for i in 0..TAPS {
+            self.taps[i] = self.taps[i].saturating_add(self.past[i].signum() * turn);
+        }
+        self.past.copy_within(0..TAPS - 1, 1);
+        self.past[0] = change.clamp(-32767, 32767) as i16;
+        self.index = (self.index + [-1, -1, -1, -1, 2, 4, 6, 8][m as usize]).clamp(0, 88);
+        self.before = self.last;
+        self.last = nibble;
+        let mut sum = 0i32;
+        for i in 0..TAPS {
+            sum = sum.wrapping_add(i32::from(self.past[i]) * i32::from(self.taps[i]));
+        }
+        self.guess = sum >> 14;
+        self.expect = (self.guess * 8 / STEPS[self.index as usize]).clamp(-20, 20);
+    }
+    #[inline(always)]
+    fn contexts(&self) -> [u32; 4] {
+        let e = (self.expect + 32) as u32;
+        let ratio = (i32::from(self.past[0]) * 4 / STEPS[self.index as usize]).clamp(-15, 15);
+        [
+            mix_ctx(2, e | 1 << 8, 0),
+            mix_ctx(3, e | (self.index as u32 >> 2) << 8, 0),
+            mix_ctx(4, e >> 1 | self.last << 8 | self.before << 12, 0),
+            mix_ctx(5, (ratio + 16) as u32 | self.last << 8 | (self.index as u32 >> 3) << 12, 0),
+        ]
+    }
+}
+const WAVE_RATE: i16 = 24;
+
 /// Shared model. `buf[..start]` is history, `buf[start..]` the block (already present when encoding).
 /// Returns `false` when the encoder gives up on incompressible input.
 #[inline(always)]
-fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, io: &mut I) -> bool {
+fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mode: Mode, io: &mut I) -> bool {
     let end = buf.len();
     let n = end - start;
     let d = dims(n, end);
@@ -717,6 +806,8 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, io:
     let mut miss = 0u32; // recent misses of the current source
     let mut no_burst = 0usize; // burst scales disabled until the next miss
     let mut pos = start;
+    let mut wave = Wave::default();
+    let mut heard = start; // bytes before this one went through `wave`
 
     while pos < end {
         let rel = pos - start;
@@ -813,7 +904,7 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, io:
         let (s1, s2) = (back(st), back(2 * st));
         let tag = (ws.stride_id as u32) << 2 | (rel % st) as u32 & 3;
         let c3 = b1 | b2 << 8 | b3 << 16;
-        let ctx: [u32; H] = [
+        let mut ctx: [u32; H] = [
             mix_ctx(0, c3 & 0xFFFF, 0),                       // order 2
             mix_ctx(1, c3, 0),                                // order 3
             mix_ctx(2, b2 | b3 << 8, 0),                      // orders 2 and 3 without the last byte
@@ -824,8 +915,47 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, io:
         let el = if expected.is_some() { len_bucket(mlen) } else { 0 };
         let mut ebyte = expected.map_or(0, |e| e as u32 | 256);
         let mut c0 = 1u32;
-        let phase = (b1 >> 4) as usize;
-        let column = (s1 as usize >> 5) << 8;
+        let mut phase = (b1 >> 4) as usize;
+        let mut column = (s1 as usize >> 5) << 8;
+        match mode {
+            Mode::Plain => {}
+            Mode::Ima => {
+                heard = heard.max(pos.saturating_sub(64));
+                while heard < pos {
+                    wave.push(u32::from(buf[heard]) >> 4);
+                    wave.push(u32::from(buf[heard]) & 15);
+                    heard += 1;
+                }
+                ctx[2..].copy_from_slice(&wave.contexts());
+                phase = (wave.expect + 20) as usize * 16 / 41;
+                column = (wave.index as usize / 12) << 8;
+            }
+            Mode::Dsp { phase: skip } => {
+                let col = (rel + usize::from(skip)) % FRAME;
+                if col == 0 {
+                    let (h1, h2) = (back(FRAME), back(2 * FRAME));
+                    ctx[2] = mix_ctx(2, h1 | 1 << 20, 0);
+                    ctx[3] = mix_ctx(3, h1 | h2 << 8 | 1 << 20, 0);
+                    ctx[4] = mix_ctx(4, h1 | (b1 >> 4) << 8 | (b2 >> 4) << 12 | 1 << 20, 0);
+                    ctx[5] = mix_ctx(5, h1 & 15 | (h2 & 15) << 4 | 1 << 20, 0);
+                    phase = (h1 >> 4) as usize;
+                    column = 7 << 8;
+                } else {
+                    let head = back(col);
+                    let near = if col > 1 { b1 } else { back(2) };
+                    let far = if col > 2 { b2 } else { back(3) };
+                    let loud = |b: u32| (b >> 4 ^ (b >> 7).wrapping_neg() & 15) + (b & 15 ^ (b >> 3 & 1).wrapping_neg() & 15);
+                    ctx[0] = mix_ctx(0, head | (near & 15) << 8, 0);
+                    ctx[1] = mix_ctx(1, head | (near & 0xCC) << 8 | (far & 0xCC) << 16, 0);
+                    ctx[2] = mix_ctx(2, head | near << 8, 0);
+                    ctx[3] = mix_ctx(3, head >> 4 | near << 8 | (far & 15) << 16, 0);
+                    ctx[4] = mix_ctx(4, head | (loud(near) + loud(far)) << 8 | (near & 8) << 16, 0);
+                    ctx[5] = mix_ctx(5, head | (col as u32) << 8, 0);
+                    phase = (head & 15) as usize;
+                    column = (col.min(6)) << 8;
+                }
+            }
+        }
         let cal = (b1 as usize >> 6) << 8;
         lits += 1;
         let slow = (65536 / ((lits >> 5) + 6).min(256)) as u16;
@@ -835,6 +965,11 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, io:
         let d1 = (b1 as usize) << 8;
         let sym = if I::ENC { buf[pos] as u32 } else { 0 };
         for low in 0..2u32 {
+            if low == 1 && mode == Mode::Ima {
+                wave.push(c0 & 15);
+                ctx[2..].copy_from_slice(&wave.contexts());
+                phase = (wave.expect + 20) as usize * 16 / 41;
+            }
             // Work on local copies of the six 16-byte rows for the four bits of this nibble.
             let mut at = [0usize; H];
             let mut row = [[0u8; 16]; H];
@@ -917,6 +1052,10 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, io:
             }
         }
         let byte = c0 as u8;
+        if mode == Mode::Ima {
+            wave.push(c0 & 15);
+            heard = pos + 1;
+        }
         if !I::ENC {
             buf[pos] = byte;
         }
@@ -979,11 +1118,11 @@ const GATE_MIN: u32 = 65536 / 4;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-unsafe fn run_avx2<I: Io>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, io: &mut I) -> bool {
-    run::<I, Avx2>(ws, buf, start, io)
+unsafe fn run_avx2<I: Io>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mode: Mode, io: &mut I) -> bool {
+    run::<I, Avx2>(ws, buf, start, mode, io)
 }
 
-fn dispatch<I: Io>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, io: &mut I) -> bool {
+fn dispatch<I: Io>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mode: Mode, io: &mut I) -> bool {
     #[cfg(target_arch = "x86_64")]
     if ws.simd
         && std::arch::is_x86_feature_detected!("bmi1")
@@ -991,17 +1130,21 @@ fn dispatch<I: Io>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, io: &mu
         && std::arch::is_x86_feature_detected!("lzcnt")
     {
         // SAFETY: `simd` implies AVX2, the other features were just checked.
-        return unsafe { run_avx2(ws, buf, start, io) };
+        return unsafe { run_avx2(ws, buf, start, mode, io) };
     }
     #[cfg(target_arch = "aarch64")]
     if ws.simd {
-        return run::<I, Neon>(ws, buf, start, io);
+        return run::<I, Neon>(ws, buf, start, mode, io);
     }
-    run::<I, Plain>(ws, buf, start, io)
+    run::<I, Plain>(ws, buf, start, mode, io)
 }
 
 /// Encode `x` with `base` as history. Empty output means the block is not worth coding.
 pub fn encode_with_base(ws: &mut Ncm5Workspace, x: &[u8], base: &[u8]) -> Vec<u8> {
+    encode_as(ws, x, base, Mode::Plain)
+}
+
+fn encode_as(ws: &mut Ncm5Workspace, x: &[u8], base: &[u8], mode: Mode) -> Vec<u8> {
     if x.is_empty() {
         return Vec::new();
     }
@@ -1010,7 +1153,7 @@ pub fn encode_with_base(ws: &mut Ncm5Workspace, x: &[u8], base: &[u8]) -> Vec<u8
     buf.extend_from_slice(base);
     buf.extend_from_slice(x);
     let mut io = Enc { lo: 0, hi: u64::MAX, out: Vec::with_capacity(x.len() / 2 + 64) };
-    let ok = dispatch(ws, &mut buf, base.len(), &mut io);
+    let ok = dispatch(ws, &mut buf, base.len(), mode, &mut io);
     ws.buf = buf;
     if ok {
         io.finish()
@@ -1021,16 +1164,103 @@ pub fn encode_with_base(ws: &mut Ncm5Workspace, x: &[u8], base: &[u8]) -> Vec<u8
 
 /// Decode `n` bytes with the same history as the encoder.
 pub fn decode_with_base(ws: &mut Ncm5Workspace, src: &[u8], n: usize, base: &[u8]) -> Vec<u8> {
+    decode_as(ws, src, n, base, Mode::Plain)
+}
+
+fn decode_as(ws: &mut Ncm5Workspace, src: &[u8], n: usize, base: &[u8], mode: Mode) -> Vec<u8> {
     let mut buf = std::mem::take(&mut ws.buf);
     buf.clear();
     buf.extend_from_slice(base);
     buf.resize(base.len() + n, 0);
     let mut io = Dec::new(src);
-    dispatch(ws, &mut buf, base.len(), &mut io);
+    dispatch(ws, &mut buf, base.len(), mode, &mut io);
     let out = buf[base.len()..].to_vec();
     ws.buf = buf;
     out
 }
+impl Mode {
+    /// Value of the filter byte; 1 to 4 are code filters.
+    fn id(self) -> u8 {
+        match self {
+            Self::Plain => 0,
+            Self::Ima => 16,
+            Self::Dsp { phase } => 32 + phase,
+        }
+    }
+    fn from_id(id: u8) -> Option<Self> {
+        match id {
+            16 => Some(Self::Ima),
+            32..=39 => Some(Self::Dsp { phase: id - 32 }),
+            _ => None,
+        }
+    }
+    /// Bytes in the order the model wants. Its own inverse.
+    fn arrange(self, x: &[u8]) -> Option<Vec<u8>> {
+        (self == Self::Ima).then(|| x.iter().map(|b| b.rotate_left(4)).collect())
+    }
+}
+
+/// Smallest block worth a sound test, and the part of it that is tried.
+const MIN_SOUND: usize = 4096;
+const TRIAL: usize = 48 << 10;
+
+/// Recognize sound: a cheap statistic picks a candidate, a trial on a sample confirms it.
+fn detect_sound(ws: &mut Ncm5Workspace, x: &[u8]) -> Mode {
+    if x.len() < MIN_SOUND {
+        return Mode::Plain;
+    }
+    let part = &x[(x.len() - x.len().min(TRIAL)) / 2..][..x.len().min(TRIAL)];
+    let skipped = (x.len() - part.len()) / 2;
+    // Both kinds look like noise, except for the DSP frame headers: a column of repeated values.
+    let mut counts = [[0u32; 256]; FRAME];
+    for row in part.chunks_exact(FRAME) {
+        for (c, &b) in counts.iter_mut().zip(row) {
+            c[usize::from(b)] += 1;
+        }
+    }
+    let rows = (part.len() / FRAME) as u64;
+    let same = counts.map(|c| c.iter().map(|&n| u64::from(n) * u64::from(n)).sum::<u64>());
+    let (at, &top) = same.iter().enumerate().max_by_key(|s| s.1).unwrap();
+    let rest = (same.iter().sum::<u64>() - top) / (FRAME as u64 - 1);
+    if rest * 256 > rows * (rows * 6 + 512) {
+        return Mode::Plain;
+    }
+    let mut candidate = Mode::Plain;
+    if top > rest * 4 {
+        let phase = (FRAME - (at + skipped) % FRAME) % FRAME;
+        candidate = Mode::Dsp { phase: phase as u8 };
+    } else {
+        // IMA: the filter guesses the sign of clear changes far better than chance.
+        let mut wave = Wave::default();
+        let (mut sure, mut right) = (0u32, 0u32);
+        for &b in &part[..part.len().min(16 << 10)] {
+            for nibble in [u32::from(b) & 15, u32::from(b) >> 4] {
+                if wave.expect.abs() >= 3 {
+                    sure += 1;
+                    right += u32::from((wave.expect < 0) == (nibble & 8 != 0));
+                }
+                wave.push(nibble);
+            }
+        }
+        if sure >= 256 && right * 100 >= sure * 80 {
+            candidate = Mode::Ima;
+        }
+    }
+    let shifted = match candidate {
+        Mode::Plain => return Mode::Plain,
+        Mode::Ima => Mode::Ima,
+        Mode::Dsp { phase } => Mode::Dsp { phase: ((usize::from(phase) + skipped) % FRAME) as u8 },
+    };
+    let plain = encode_as(ws, part, &[], Mode::Plain).len();
+    let arranged = shifted.arrange(part);
+    let sound = encode_as(ws, arranged.as_deref().unwrap_or(part), &[], shifted).len();
+    if sound != 0 && (plain == 0 || sound * 200 < plain * 199) {
+        candidate
+    } else {
+        Mode::Plain
+    }
+}
+
 /// Encode Record 21 (`[21, filter, payload]`), or Record 3 (uniform) / Record 0 (stored).
 pub fn encode_record(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool) -> Vec<u8> {
     let stored = || {
@@ -1048,8 +1278,14 @@ pub fn encode_record(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool) -> Vec<u8> {
     if x.len() < 64 || crate::ncm::is_truly_random(x) {
         return stored();
     }
-    let (filter, buf) = crate::asset_filter::select_code_filter(x, ctr);
-    let payload = encode_with_base(ws, buf.as_deref().unwrap_or(x), &[]);
+    let (mut filter, mut buf) = crate::asset_filter::select_code_filter(x, ctr);
+    let mut mode = Mode::Plain;
+    if filter == 0 {
+        mode = detect_sound(ws, x);
+        filter = mode.id();
+        buf = mode.arrange(x);
+    }
+    let payload = encode_as(ws, buf.as_deref().unwrap_or(x), &[], mode);
     if payload.is_empty()
         || payload.len() + 2 >= x.len()
         || (x.len() >= 32_768 && payload.len() * 100 >= x.len() * 99)
@@ -1075,13 +1311,17 @@ pub fn encode_base_record(
     }
     // Both sides go through the filter, so shared code stays aligned.
     let (id, buf) = crate::asset_filter::select_code_filter(x, ctr);
+    let mut mode = Mode::Plain;
     let filtered = match (id, buf) {
-        (0, _) | (_, None) => None,
+        (0, _) | (_, None) => {
+            mode = detect_sound(ws, x);
+            mode.arrange(x).zip(mode.arrange(base)).map(|(b, h)| (mode.id(), b, h))
+        }
         (id, Some(b)) => crate::asset_filter::apply_lzrange_filter(id, base).ok().map(|h| (id, b, h)),
     };
     let payload = match &filtered {
-        Some((_, b, h)) => encode_with_base(ws, b, h),
-        None => encode_with_base(ws, x, base),
+        Some((_, b, h)) => encode_as(ws, b, h, mode),
+        None => encode_as(ws, x, base, mode),
     };
     if payload.is_empty() || payload.len() + 6 >= x.len() {
         return None;
@@ -1089,7 +1329,7 @@ pub fn encode_base_record(
     let mut out = Vec::with_capacity(payload.len() + 6);
     out.push(22);
     out.extend_from_slice(&base_id.to_le_bytes());
-    out.push(filtered.map_or(0, |f| f.0));
+    out.push(filtered.map_or(mode.id(), |f| f.0));
     out.extend_from_slice(&payload);
     Some(out)
 }
@@ -1099,7 +1339,7 @@ const MAX_BASED: usize = 2 << 20;
 /// Decode the body of Record 21 (after the kind byte).
 pub fn decode_record(ws: &mut Ncm5Workspace, data: &[u8], n: usize) -> Result<Vec<u8>, String> {
     let (&filter, payload) = data.split_first().ok_or("short NCM5 record")?;
-    finish(filter, payload, n, |p| decode_with_base(ws, p, n, &[]))
+    finish(filter, payload, n, |p, mode| decode_as(ws, p, n, &[], mode))
 }
 
 /// Decode a whole Record 22 with its decoded base.
@@ -1112,24 +1352,31 @@ pub fn decode_base_record(
     if data.len() < 7 || data[0] != 22 || n > MAX_BASED || base.len() > MAX_BASED {
         return Err("bad NCM5 base record".into());
     }
-    let filtered = match data[5] {
-        0 => None,
-        id => Some(crate::asset_filter::apply_lzrange_filter(id, base)?),
+    let filtered = match (data[5], Mode::from_id(data[5])) {
+        (0, _) => None,
+        (_, Some(mode)) => mode.arrange(base),
+        (id, None) => Some(crate::asset_filter::apply_lzrange_filter(id, base)?),
     };
     let hist = filtered.as_deref().unwrap_or(base);
-    finish(data[5], &data[6..], n, |p| decode_with_base(ws, p, n, hist))
+    finish(data[5], &data[6..], n, |p, mode| decode_as(ws, p, n, hist, mode))
 }
 
 fn finish(
     filter: u8,
     payload: &[u8],
     n: usize,
-    decode: impl FnOnce(&[u8]) -> Vec<u8>,
+    decode: impl FnOnce(&[u8], Mode) -> Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     if n == 0 || payload.is_empty() {
         return Err("short NCM5 payload".into());
     }
-    let out = crate::asset_filter::revert_lzrange_filter(filter, decode(payload))?;
+    let out = match Mode::from_id(filter) {
+        Some(mode) => {
+            let out = decode(payload, mode);
+            mode.arrange(&out).unwrap_or(out)
+        }
+        None => crate::asset_filter::revert_lzrange_filter(filter, decode(payload, Mode::Plain))?,
+    };
     if out.len() != n {
         return Err("bad NCM5 length".into());
     }
@@ -1139,6 +1386,84 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Synthetic tone coded like the DS and GameCube encoders do.
+    fn sound(n: usize) -> (Vec<u8>, Vec<u8>) {
+        let wave = |i: usize| {
+            let r = (i as u32).wrapping_mul(0x9E37_79B1);
+            let hiss = ((r ^ r >> 15).wrapping_mul(K1) >> 24) as i32;
+            let tri = |p: usize, a: i32| (i as i32 % p as i32 - p as i32 / 2).abs() * a;
+            tri(97, 140) + tri(61, 60) + tri(1009, 9) - 9000 + hiss
+        };
+        let (mut ima, mut dsp) = (Vec::new(), Vec::new());
+        let (mut index, mut value) = (0i32, 0i32);
+        let mut nibble = |i: usize| {
+            let step = STEPS[index as usize];
+            let d = wave(i) - value;
+            let m = (d.abs() * 4 / step).min(7);
+            let size = (step * (2 * m + 1)) >> 3;
+            value += if d < 0 { -size } else { size };
+            index = (index + [-1, -1, -1, -1, 2, 4, 6, 8][m as usize]).clamp(0, 88);
+            (m | if d < 0 { 8 } else { 0 }) as u8
+        };
+        let mut s = 99u32;
+        for i in 0..n {
+            ima.push(nibble(2 * i) | nibble(2 * i + 1) << 4);
+            s = s.wrapping_mul(0x41C6_4E6D).wrapping_add(12345);
+            let r = (s >> 20) as u8;
+            let loud = (i / 8 / 40) % 6;
+            dsp.push(if i % 8 == 3 { (loud * 17 % 128) as u8 } else { r & [0x33, 0xFF, 0x77, 0xFF, 0x77, 0xFF][loud] });
+        }
+        (ima, dsp)
+    }
+
+    #[test]
+    fn sound_is_recognized_and_roundtrips() {
+        let mut ws = Ncm5Workspace::new();
+        let (ima, dsp) = sound(60_000);
+        assert_eq!(detect_sound(&mut ws, &ima), Mode::Ima);
+        for (x, want) in [(&ima[..], 16), (&ima[1..5000], 16), (&dsp[..], 37), (&dsp[2..], 39)] {
+            let rec = encode_record(&mut ws, x, false);
+            let y = decode_record(&mut ws, &rec[1..], x.len()).unwrap();
+            assert!(y == x);
+            assert_eq!(rec[0], 21);
+            if x.len() > 10_000 {
+                assert_eq!(rec[1], want);
+            }
+            let simd = std::mem::replace(&mut ws.simd, false);
+            assert!(encode_record(&mut ws, x, false) == rec);
+            ws.simd = simd;
+            let base = &x[..x.len() / 2];
+            let rec = encode_base_record(&mut ws, x, base, 5, false).unwrap();
+            assert!(decode_base_record(&mut ws, &rec, base, x.len()).unwrap() == x);
+            assert!(rec.len() < x.len() / 2 + 2000);
+        }
+    }
+
+    #[test]
+    fn unknown_modes_fail() {
+        let mut ws = Ncm5Workspace::new();
+        for id in 0..=255u8 {
+            let ok = matches!(id, 0..=16 | 32..=39);
+            let y = decode_record(&mut ws, &[id, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 64);
+            assert!(ok || y.is_err(), "{id}");
+        }
+    }
+
+    /// Detection and gain on real blocks: `GCNC_BLK="file file" cargo test sound_detect -- --ignored`.
+    #[test]
+    #[ignore]
+    fn sound_detect() {
+        let mut ws = Ncm5Workspace::new();
+        for path in std::env::var("GCNC_BLK").unwrap().split_whitespace() {
+            let x = std::fs::read(path).unwrap();
+            let mode = detect_sound(&mut ws, &x);
+            let plain = encode_as(&mut ws, &x, &[], Mode::Plain).len();
+            let rec = encode_record(&mut ws, &x, false);
+            assert!(rec[0] != 21 || decode_record(&mut ws, &rec[1..], x.len()).unwrap() == x);
+            println!("{path} {} {plain} {} {mode:?}", x.len(), rec.len());
+        }
+    }
 
     fn noise(seed: &mut u64) -> u8 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
