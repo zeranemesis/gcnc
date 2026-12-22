@@ -49,7 +49,7 @@ public final class App extends Activity {
     LinearLayout c=new LinearLayout(this);c.setOrientation(LinearLayout.VERTICAL);
     scroll.setBackgroundColor(Color.rgb(242,247,247));
     c.setPadding(dp(22),dp(32),dp(22),dp(42));scroll.addView(c);
-    text(c,"GCNC   /   0.23",16,true);
+    text(c,"GCNC   /   0.24",16,true);
     text(c,"GameCube et 3DS",28,true);
     text(c,"Choisissez une image ou une archive locale. Les originaux restent en place.",16,false);
     button(c,"Choisir un fichier",()->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1));

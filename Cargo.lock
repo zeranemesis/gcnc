@@ -70,7 +70,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "gcnc"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "jni-sys 0.3.1",
  "sha2",

@@ -1541,6 +1541,85 @@ impl RawDeflate {
     }
 }
 
+/// Whether `src[at..]` starts with a dynamic block whose three Huffman codes are complete, as every
+/// real encoder writes them. Almost no other data passes, so that streams without any header can
+/// be searched for.
+pub fn looks_like_deflate(src: &[u8], at: usize) -> bool {
+    // A run of code lengths must fill the code space exactly.
+    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let word = |bit: usize| -> u64 {
+        let p = at + (bit >> 3);
+        match src.get(p..p + 8) {
+            Some(w) => u64::from_le_bytes(w.try_into().unwrap()) >> (bit & 7),
+            None => 0,
+        }
+    };
+    let head = word(0);
+    let (hlit, hdist, hclen) = ((head >> 3 & 31) as usize, (head >> 8 & 31) as usize, (head >> 13 & 15) as usize);
+    if head >> 1 & 3 != 2 || hlit > 29 || hdist > 29 {
+        return false;
+    }
+    let codes = word(17);
+    let mut lens = [0u8; 19];
+    let mut space = 0u32;
+    for (i, &sym) in ORDER[..hclen + 4].iter().enumerate() {
+        // 19 fields of 3 bits: 57 bits, one read is enough.
+        let l = (codes >> (3 * i) & 7) as u8;
+        lens[sym] = l;
+        space += if l == 0 { 0 } else { 128 >> l };
+    }
+    if space != 128 {
+        return false;
+    }
+    let mut table = [0u8; 128];
+    let mut code = 0u32;
+    for l in 1..=7u32 {
+        for (sym, _) in lens.iter().enumerate().filter(|s| u32::from(*s.1) == l) {
+            let mut i = (code.reverse_bits() >> (32 - l)) as usize;
+            while i < 128 {
+                table[i] = (sym as u8) << 3 | l as u8;
+                i += 1 << l;
+            }
+            code += 1;
+        }
+        code <<= 1;
+    }
+    let mut bit = 17 + 3 * (hclen + 4);
+    let (nlit, total) = (hlit + 257, hlit + hdist + 258);
+    let (mut lit, mut dist, mut n, mut last, mut end) = (0u32, 0u32, 0usize, 0u32, false);
+    let mut distances = 0;
+    while n < total {
+        let w = word(bit);
+        let e = table[(w & 127) as usize];
+        let (sym, l) = (u32::from(e >> 3), usize::from(e & 7));
+        let (value, count, used) = match sym {
+            16 if n == 0 => return false,
+            16 => (last, 3 + (w >> l & 3) as usize, l + 2),
+            17 => (0, 3 + (w >> l & 7) as usize, l + 3),
+            18 => (0, 11 + (w >> l & 127) as usize, l + 7),
+            v => (v, 1, l),
+        };
+        bit += used;
+        if n + count > total {
+            return false;
+        }
+        if value != 0 {
+            let first = nlit.saturating_sub(n).min(count);
+            lit += (first as u32) << (15 - value);
+            dist += ((count - first) as u32) << (15 - value);
+            distances += count - first;
+            end |= (n..n + count).contains(&256);
+            if lit > 1 << 15 || dist > 1 << 15 {
+                return false;
+            }
+        }
+        last = value;
+        n += count;
+    }
+    // One distance code alone may leave half of the space unused.
+    end && lit == 1 << 15 && (dist == 1 << 15 || distances <= 1)
+}
+
 /// Parse the raw DEFLATE stream at `src[start..]`, which may have trailing data.
 pub fn parse_deflate(src: &[u8], start: usize, max_raw: usize) -> Option<RawDeflate> {
     let x = inflate(src, start, max_raw)?;

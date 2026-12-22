@@ -128,7 +128,7 @@ class GCNC : Form {
     });
  }
  public GCNC(){
-    Text="GCNC 0.23   •   Compression 100% Neuronale";Font=new Font("Segoe UI",10);MinimumSize=new Size(780,530);Size=new Size(930,595);StartPosition=FormStartPosition.CenterScreen;
+    Text="GCNC 0.24   •   Compression 100% Neuronale";Font=new Font("Segoe UI",10);MinimumSize=new Size(780,530);Size=new Size(930,595);StartPosition=FormStartPosition.CenterScreen;
     BackColor=Color.FromArgb(241,246,247);ForeColor=Color.FromArgb(22,51,70);
     var root=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(22),ColumnCount=1,RowCount=7};Controls.Add(root);
     foreach(float h in new float[]{52,44,52,152,34})root.RowStyles.Add(new RowStyle(SizeType.Absolute,h));

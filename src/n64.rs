@@ -64,7 +64,7 @@ impl Order {
 }
 
 /// Smallest DEFLATE stream accepted: without a checksum, short ones prove little.
-const MIN_DEFLATE: usize = 256;
+const MIN_DEFLATE: usize = 128;
 /// Smallest slide stream accepted; these have a real magic and a full header.
 const MIN_SLIDE: usize = 24;
 /// Largest decompressed asset accepted.
@@ -98,6 +98,8 @@ enum Frame {
     /// The same, followed by zeros up to a multiple of 4 bytes.
     Lz10Pad = 11,
     Lz11Pad = 12,
+    /// DEFLATE without any header (Banjo-Tooie, Conker, `CSO` discs).
+    Deflate = 13,
 }
 
 impl Frame {
@@ -116,6 +118,7 @@ impl Frame {
             10 => Self::Lz11,
             11 => Self::Lz10Pad,
             12 => Self::Lz11Pad,
+            13 => Self::Deflate,
             _ => return Err("bad N64 item".into()),
         })
     }
@@ -298,12 +301,23 @@ fn asset_at(x: &[u8], i: usize, order: Order) -> Option<Asset> {
     if order == Order::Nitro {
         return nitro_at(x, i);
     }
-    if !is_candidate(x, i) {
-        return None;
-    }
-    let a = parse_asset(&x[i..])?;
+    let known = if is_candidate(x, i) { parse_asset(&x[i..]) } else { None };
+    let a = match known {
+        Some(a) => a,
+        None if deflate::looks_like_deflate(x, i) => {
+            let d = deflate::parse_deflate(x, i, MAX_RAW)?;
+            Asset {
+                frame: Frame::Deflate,
+                len: d.end() - i,
+                stream: Stream::Deflate(d, vec![]),
+            }
+        }
+        None => return None,
+    };
     let min = match a.stream {
         Stream::Slide(_) => MIN_SLIDE,
+        // A checksum proves even a short stream.
+        Stream::Deflate(..) if matches!(a.frame, Frame::Gzip | Frame::Zlib) => MIN_SLIDE,
         Stream::Deflate(..) => MIN_DEFLATE,
     };
     (a.len >= min).then_some(a)
@@ -511,6 +525,7 @@ fn decode_asset(
         Frame::Rare32 => [&[0x11, 0x72], &size[..]].concat(),
         Frame::RareBare => vec![0x11, 0x72],
         Frame::Rare24 => [&[0x11, 0x73], &size[1..]].concat(),
+        Frame::Deflate => vec![],
         _ => return Err("bad N64 item".into()),
     };
     let mut out = deflate::reconstruct_deflate(&mut ws.gzip, raw, patch, head)?;
@@ -636,14 +651,14 @@ pub(crate) mod tests {
                 N64Workspace::default,
                 |ws, i| {
                     let (s, e, _) = found[i];
-                    let a = parse_asset(&x[s..e]).unwrap();
+                    let a = asset_at(&x[s..e], 0, Order::Big).unwrap();
                     let p = encode_asset(ws, &a, &mut HINT.clone());
                     let ok = decode_asset(ws, a.frame, a.raw(), &p).unwrap() == x[s..e];
                     (a.frame, a.len, a.raw().len(), p.len(), ok)
                 },
             );
             print!("{order:?}");
-            for id in 1..9 {
+            for id in 1..14 {
                 let frame = Frame::from_id(id).unwrap();
                 let of: Vec<_> = parts.iter().filter(|p| p.0 == frame).collect();
                 if !of.is_empty() {
@@ -789,7 +804,7 @@ pub(crate) mod tests {
         let mut x = vec![0x80, 0x37, 0x12, 0x40];
         x.extend(asset(9, 5000));
         let gzip = [&[10, 0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 2, 3][..], &[9, 1, 2, 0]].concat();
-        let kinds: [(Frame, &[u8]); 9] = [
+        let kinds: [(Frame, &[u8]); 10] = [
             (Frame::Mio0, &[0, 0, 0]),
             (Frame::Mio0, &[1, 0, 0]),
             (Frame::Yay0, &[0, 0, 0]),
@@ -799,6 +814,7 @@ pub(crate) mod tests {
             (Frame::Rare32, &[9, 1, 2, 0]),
             (Frame::RareBare, &[9, 1, 2, 0]),
             (Frame::Rare24, &[9, 1, 2, 0]),
+            (Frame::Deflate, &[9, 1, 2, 0]),
         ];
         let mut count = 0;
         for round in 0..3u32 {
