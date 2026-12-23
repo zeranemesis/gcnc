@@ -274,7 +274,7 @@ pub(crate) fn members(path: &Path, tmp: &Path) -> Result<Option<Vec<(String, Fil
         let disc = if is("gcz") { open_gcz(&mut f, tmp) } else { crate::rvz::open(&mut f, tmp) };
         disc.map(|x| vec![(format!("{name}.iso"), x)])
     } else {
-        open(&mut f, tmp)
+        open(&mut f, || Ok(tempfile::tempfile_in(tmp)?))
     };
     match opened {
         Ok(v) => Ok(Some(v)),
@@ -286,7 +286,17 @@ pub(crate) fn members(path: &Path, tmp: &Path) -> Result<Option<Vec<(String, Fil
     }
 }
 
-fn open(f: &mut File, tmp: &Path) -> Result<Vec<(String, File)>> {
+struct Member {
+    name: String,
+    method: usize,
+    crc: u32,
+    packed: u64,
+    raw: u64,
+    at: u64,
+}
+
+/// The files that a zip lists.
+fn directory(f: &mut File) -> Result<Vec<Member>> {
     let size = f.metadata()?.len();
     let tail_len = size.min(65_557);
     f.seek(SeekFrom::Start(size - tail_len))?;
@@ -304,7 +314,7 @@ fn open(f: &mut File, tmp: &Path) -> Result<Vec<(String, File)>> {
     f.seek(SeekFrom::Start(dir_at))?;
     f.read_exact(&mut dir)?;
     let mut d = dir.as_slice();
-    let mut out: Vec<(String, File)> = Vec::new();
+    let mut out: Vec<Member> = Vec::new();
     for _ in 0..count {
         if d.len() < 46 || !d.starts_with(b"PK\x01\x02") {
             return Err("bad zip entry".into());
@@ -322,39 +332,73 @@ fn open(f: &mut File, tmp: &Path) -> Result<Vec<(String, File)>> {
             return Err("encrypted, zip64 or unsupported member".into());
         }
         let name = name.rsplit(['/', '\\']).next().unwrap_or("").to_string();
-        if name.is_empty() || out.iter().any(|(n, _)| *n == name) {
+        if name.is_empty() || out.iter().any(|m| m.name == name) {
             return Err("ambiguous member names".into());
         }
         if at + 30 > size {
             return Err("bad member offset".into());
         }
-        let mut h = [0; 30];
-        f.seek(SeekFrom::Start(at))?;
-        f.read_exact(&mut h)?;
-        let from = at + 30 + (u16_at(&h, 26) + u16_at(&h, 28)) as u64;
-        if !h.starts_with(b"PK\x03\x04") || from + packed > size {
-            return Err("bad member header".into());
-        }
-        f.seek(SeekFrom::Start(from))?;
-        let mut data = vec![0; packed as usize];
-        f.read_exact(&mut data)?;
-        let mut file = tempfile::tempfile_in(tmp)?;
-        let got = if method == 8 {
-            inflate(&data, raw, &mut file)?
-        } else if packed == raw {
-            file.write_all(&data)?;
-            !crc32(!0, &data)
-        } else {
-            return Err("bad stored member".into());
-        };
-        if got != crc {
-            return Err("member CRC-32 differs".into());
-        }
-        out.push((name, file));
+        out.push(Member { name, method, crc, packed, raw, at });
     }
     if out.is_empty() {
         return Err("no file inside".into());
     }
+    Ok(out)
+}
+
+fn extract(f: &mut File, m: &Member, out: &mut impl Write) -> Result<()> {
+    let mut h = [0; 30];
+    f.seek(SeekFrom::Start(m.at))?;
+    f.read_exact(&mut h)?;
+    let from = m.at + 30 + (u16_at(&h, 26) + u16_at(&h, 28)) as u64;
+    if !h.starts_with(b"PK\x03\x04") || from + m.packed > f.metadata()?.len() {
+        return Err("bad member header".into());
+    }
+    f.seek(SeekFrom::Start(from))?;
+    let mut data = vec![0; m.packed as usize];
+    f.read_exact(&mut data)?;
+    let got = if m.method == 8 {
+        inflate(&data, m.raw, out)?
+    } else if m.packed == m.raw {
+        out.write_all(&data)?;
+        !crc32(!0, &data)
+    } else {
+        return Err("bad stored member".into());
+    };
+    if got != m.crc {
+        return Err("member CRC-32 differs".into());
+    }
+    Ok(())
+}
+
+fn open<W: Write>(f: &mut File, make: impl Fn() -> Result<W>) -> Result<Vec<(String, W)>> {
+    let mut out = Vec::new();
+    for m in directory(f)? {
+        let mut file = make()?;
+        extract(f, &m, &mut file)?;
+        out.push((m.name, file));
+    }
+    Ok(out)
+}
+
+/// Name and size of the only file of a zip.
+pub(crate) fn single(path: &Path) -> Option<(String, u64)> {
+    match &directory(&mut File::open(path).ok()?).ok()?[..] {
+        [m] => Some((m.name.clone(), m.raw)),
+        _ => None,
+    }
+}
+
+/// Contents of the only file of a zip, of `most` bytes at most.
+pub(crate) fn read_single(path: &Path, most: u64) -> Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    let list = directory(&mut f)?;
+    let [m] = &list[..] else { return Err("several files in a zip".into()) };
+    if m.raw > most {
+        return Err("too large for a library".into());
+    }
+    let mut out = Vec::new();
+    extract(&mut f, m, &mut out)?;
     Ok(out)
 }
 
@@ -459,13 +503,13 @@ fn open_gcz(f: &mut File, tmp: &Path) -> Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
-    fn zip(name: &str, raw: &[u8], packed: &[u8], method: u8) -> Vec<u8> {
+    pub(crate) fn zip(name: &str, raw: &[u8], packed: &[u8], method: u8) -> Vec<u8> {
         let crc = (!crc32(!0, raw)).to_le_bytes();
         let mut common = vec![20, 0, 0, 0, method, 0, 0, 0, 0, 0];
         common.extend(crc);

@@ -11,6 +11,7 @@ mod expert;
 mod fast;
 mod features;
 mod fixed;
+mod follow;
 pub mod format;
 mod frames;
 pub mod gc_disc;
@@ -40,7 +41,9 @@ mod rnc;
 mod scan_net;
 mod scan_symbols;
 mod selector;
+mod studio_lz;
 mod temporal;
+pub mod tracks;
 mod unzip;
 mod zstd;
 mod weights;
@@ -51,6 +54,7 @@ mod android;
 mod predict;
 pub mod reader;
 pub mod recovery;
+pub mod solid;
 pub fn default_threads() -> usize {
     let n = std::thread::available_parallelism()
         .map(|n| n.get())

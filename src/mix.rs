@@ -6,6 +6,8 @@ use crate::{
     gc_thp::*,
 };
 pub const LIMIT: usize = 12 << 20;
+/// Most slices in a recipe.
+pub const MAX_PARTS: usize = 16384;
 
 #[derive(Default)]
 pub struct Workspace {
@@ -146,11 +148,13 @@ pub fn unpack_container(
             let matcher = ws
                 .yaz0
                 .get_or_insert_with(|| Box::new(crate::gc_yaz0::NintendoYaz0Matcher::new()));
-            let token_patch =
-                crate::gc_yaz0::encode_token_patch_with(matcher, &parsed.raw, &parsed.tokens);
+            let (mode, token_patch) =
+                crate::gc_yaz0::encode_best_patch(matcher, &parsed.raw, &parsed.tokens);
             let mut patch = Vec::with_capacity(12 + parsed.tail.len() + token_patch.len());
             patch.extend_from_slice(&parsed.reserved8);
-            patch.extend_from_slice(&(parsed.tail.len() as u32).to_le_bytes());
+            // The rule shares the length of the tail, which needs 17 bits.
+            let word = parsed.tail.len() as u32 | u32::from(mode) << 24;
+            patch.extend_from_slice(&word.to_le_bytes());
             patch.extend_from_slice(&parsed.tail);
             patch.extend_from_slice(&token_patch);
             if patch.len() > LIMIT || patch.len() * 100 >= x.len() * 45 {
@@ -286,31 +290,47 @@ pub fn assemble_recipe_record(
     packed_patch: &[u8],
     refs: &[u32],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(18 + packed_patch.len() + refs.len() * 4);
-    out.push(9);
-    out.push(codec);
-    out.extend_from_slice(&(raw_len as u32).to_le_bytes());
-    out.extend_from_slice(&(patch_len as u32).to_le_bytes());
-    out.extend_from_slice(&(packed_patch.len() as u32).to_le_bytes());
-    out.extend_from_slice(packed_patch);
-    out.extend_from_slice(&(refs.len() as u32).to_le_bytes());
-    for &id in refs {
+    let mut out = recipe_head(9, codec, raw_len, patch_len, packed_patch, refs.len());
+    for id in refs {
         out.extend_from_slice(&id.to_le_bytes());
     }
     out
 }
 
-/// Encode Record 9: deduplicated container recipe referencing globally deduplicated raw chunks.
-#[cfg(test)]
-pub fn encode_recipe_record(
-    ws: &mut Workspace,
+fn recipe_head(kind: u8, codec: u8, raw_len: usize, patch_len: usize, packed_patch: &[u8], count: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18 + packed_patch.len() + count * 12);
+    out.extend_from_slice(&[kind, codec]);
+    out.extend_from_slice(&(raw_len as u32).to_le_bytes());
+    out.extend_from_slice(&(patch_len as u32).to_le_bytes());
+    out.extend_from_slice(&(packed_patch.len() as u32).to_le_bytes());
+    out.extend_from_slice(packed_patch);
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    out
+}
+
+/// Record 24: a container whose unpacked data is in slices of blocks.
+pub fn assemble_sliced_recipe(
     codec: u8,
     raw_len: usize,
-    patch: &[u8],
-    refs: &[u32],
+    patch_len: usize,
+    packed_patch: &[u8],
+    parts: &[Part],
 ) -> Vec<u8> {
-    let packed_patch = compress_recipe_patch(ws, patch);
-    assemble_recipe_record(codec, raw_len, patch.len(), &packed_patch, refs)
+    let mut out = recipe_head(24, codec, raw_len, patch_len, packed_patch, parts.len());
+    for p in parts {
+        for v in [p.id, p.at, p.len] {
+            out.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Slice of a block that holds unpacked data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub id: usize,
+    pub at: usize,
+    pub len: usize,
 }
 
 pub struct ParsedRecipe<'a> {
@@ -318,13 +338,28 @@ pub struct ParsedRecipe<'a> {
     pub raw_len: usize,
     pub patch_len: usize,
     pub packed_patch: &'a [u8],
-    pub refs: Vec<usize>,
+    pub parts: Vec<Part>,
+    /// Record 9 refers to whole blocks, and gives no length.
+    whole: bool,
 }
 
+impl ParsedRecipe<'_> {
+    /// Add a part to the unpacked data, from its block.
+    pub fn append(&self, raw: &mut Vec<u8>, part: &Part, block: &[u8]) -> Result<()> {
+        let slice = if self.whole { Some(block) } else { block.get(part.at..part.at + part.len) };
+        let slice = slice.filter(|s| raw.len() + s.len() <= self.raw_len);
+        raw.extend_from_slice(slice.ok_or("bad recipe slice")?);
+        Ok(())
+    }
+}
+
+/// Record 9 or 24: a container, as its unpacked data and a patch.
 pub fn parse_recipe(mut data: &[u8]) -> Result<ParsedRecipe<'_>> {
-    if take(&mut data, 1)?[0] != 9 {
+    let kind = take(&mut data, 1)?[0];
+    if !matches!(kind, 9 | 24) {
         return Err("expected recipe record".into());
     }
+    let whole = kind == 9;
     let codec = take(&mut data, 1)?[0];
     if !matches!(codec, 1..=6) {
         return Err("unknown recipe codec".into());
@@ -336,21 +371,20 @@ pub fn parse_recipe(mut data: &[u8]) -> Result<ParsedRecipe<'_>> {
         return Err("bad recipe size".into());
     }
     let packed_patch = take(&mut data, packed_patch_len)?;
-    let num_refs = number(&mut data)?;
-    if num_refs == 0 || num_refs > 16384 || data.len() != num_refs * 4 {
+    let count = number(&mut data)?;
+    if count == 0 || count > MAX_PARTS || data.len() != count * if whole { 4 } else { 12 } {
         return Err("bad recipe refs".into());
     }
-    let mut refs = Vec::with_capacity(num_refs);
-    for _ in 0..num_refs {
-        refs.push(number(&mut data)?);
+    let mut parts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = number(&mut data)?;
+        let (at, len) = if whole { (0, 0) } else { (number(&mut data)?, number(&mut data)?) };
+        if at > LIMIT || len > LIMIT {
+            return Err("bad recipe slice".into());
+        }
+        parts.push(Part { id, at, len });
     }
-    Ok(ParsedRecipe {
-        codec,
-        raw_len,
-        patch_len,
-        packed_patch,
-        refs,
-    })
+    Ok(ParsedRecipe { codec, raw_len, patch_len, packed_patch, parts, whole })
 }
 
 pub fn finish_recipe(
@@ -367,14 +401,16 @@ pub fn finish_recipe(
         1 => {
             let mut p = patch.as_slice();
             let reserved8: [u8; 8] = take(&mut p, 8)?.try_into().unwrap();
-            let tail_len = number(&mut p)?;
-            if tail_len > 65536 {
+            let word = number(&mut p)?;
+            let (tail_len, mode) = (word & 0xFF_FFFF, (word >> 24) as u8);
+            if tail_len > 65536 || mode > crate::gc_yaz0::SLIDING {
                 return Err("bad Yaz0 recipe tail".into());
             }
             let tail = take(&mut p, tail_len)?;
             let matcher = ws
                 .yaz0
                 .get_or_insert_with(|| Box::new(crate::gc_yaz0::NintendoYaz0Matcher::new()));
+            matcher.mode = mode;
             crate::gc_yaz0::reconstruct_yaz0_from_patch_with(matcher, raw, &reserved8, p, tail)?
         }
         2 => {
@@ -587,6 +623,9 @@ fn number(p: &mut &[u8]) -> Result<usize> {
     Ok(u32::from_le_bytes(take(p, 4)?.try_into().unwrap()) as usize)
 }
 pub fn decode_ncm_base(ws: &mut Workspace, data: &[u8], base: &[u8], n: usize) -> Result<Vec<u8>> {
+    if data.first() == Some(&23) {
+        return crate::solid::slice(data, base, n).map(<[u8]>::to_vec);
+    }
     if data.first() == Some(&22) {
         let ncm = ws.ncm5.get_or_insert_with(Default::default);
         return crate::ncm5::decode_base_record(ncm, data, base, n);
@@ -648,6 +687,7 @@ fn plain(ws: &mut Workspace, mut data: &[u8], n: usize) -> Result<Vec<u8>> {
             let matcher = ws
                 .yaz0
                 .get_or_insert_with(|| Box::new(crate::gc_yaz0::NintendoYaz0Matcher::new()));
+            matcher.mode = crate::gc_yaz0::NEAR_SEARCH;
             let rebuilt = crate::gc_yaz0::reconstruct_yaz0_from_patch_with(
                 matcher, &raw, &reserved8, &patch, tail,
             )?;
@@ -792,5 +832,35 @@ pub fn internal_trial(ws: &mut Workspace, x: &[u8], texture: bool, best: &mut Ve
             best.extend([10, id]);
             best.extend(b)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipe_slices_are_checked() {
+        let parts = [Part { id: 3, at: 5, len: 10 }, Part { id: 1, at: 0, len: 4 }];
+        let good = assemble_sliced_recipe(1, 14, 7, &[8; 9], &parts);
+        let rec = parse_recipe(&good).unwrap();
+        assert_eq!((rec.codec, rec.raw_len, rec.patch_len, rec.packed_patch), (1, 14, 7, &[8; 9][..]));
+        assert_eq!(rec.parts, parts);
+        let block: Vec<u8> = (0..15).collect();
+        let mut raw = Vec::new();
+        rec.append(&mut raw, &parts[0], &block).unwrap();
+        assert!(rec.append(&mut raw.clone(), &parts[0], &block).is_err(), "more than the raw size");
+        assert!(rec.append(&mut vec![], &parts[0], &block[..14]).is_err(), "outside of the block");
+        rec.append(&mut raw, &parts[1], &block).unwrap();
+        assert_eq!(raw, [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 1, 2, 3]);
+        for cut in 0..good.len() {
+            assert!(parse_recipe(&good[..cut]).is_err());
+        }
+        // Blocks of record 9 are taken whole.
+        let old = assemble_recipe_record(2, 15, 0, &[], &[7]);
+        let rec = parse_recipe(&old).unwrap();
+        let mut raw = Vec::new();
+        rec.append(&mut raw, &rec.parts[0], &block).unwrap();
+        assert_eq!((rec.parts[0].id, raw), (7, block));
     }
 }

@@ -121,11 +121,143 @@ const GAMES: &[&str] = &[
     "wbfs", "wia", "xci", "z64", "zip",
 ];
 
-/// `gcnc folder <games> <archives> [threads]`: one archive per game, or per set of similar games.
+#[derive(Default)]
+struct Total {
+    raw: u64,
+    files: u64,
+    packed: u64,
+    failed: usize,
+}
+
+/// A small game, plain or in a zip.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Small {
+    path: PathBuf,
+    /// Extension of the game itself.
+    kind: String,
+    size: u64,
+}
+
+/// Games under `dir`, subfolders included, apart from the archives folder.
+fn collect(
+    dir: &Path,
+    archives: &Path,
+    games: &mut Vec<PathBuf>,
+    small: &mut Vec<Small>,
+    skipped: &mut usize,
+) -> Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let p = e.path();
+        // Links are not followed, so there is no way around in circles.
+        if e.file_type()?.is_dir() {
+            if std::fs::canonicalize(&p)? != archives {
+                collect(&p, archives, games, small, skipped)?;
+            }
+            continue;
+        }
+        let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+        if !p.is_file() {
+            *skipped += 1;
+        } else if let Some((kind, size)) = crate::solid::small_game(&p) {
+            small.push(Small { path: p, kind, size });
+        } else if ext.is_some_and(|e| GAMES.contains(&e.as_str())) {
+            games.push(p);
+        } else {
+            *skipped += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Uncompressed size of one library archive.
+const LIBRARY: u64 = 1 << 30;
+
+/// Put the small games in archives named after the folder.
+fn libraries(
+    src: &Path,
+    dst: &Path,
+    mut small: Vec<Small>,
+    threads: usize,
+    games: &mut Vec<PathBuf>,
+    total: &mut Total,
+) -> Result<()> {
+    small.sort();
+    let mut known = Vec::new();
+    let found = crate::solid::survey(small.iter().map(|g| g.path.as_path()), threads);
+    let mut found = found.into_iter();
+    small.retain_mut(|g| match found.next().unwrap() {
+        Ok(k) if k.0 as u64 == g.size => {
+            known.push(k);
+            true
+        }
+        // A damaged zip gets an archive of its own, as it is.
+        Ok(_) => {
+            games.push(std::mem::take(&mut g.path));
+            false
+        }
+        Err(e) => {
+            eprintln!("not in the library, {e}");
+            games.push(std::mem::take(&mut g.path));
+            false
+        }
+    });
+    let title = std::fs::canonicalize(src)?;
+    let title = title.file_name().map_or("Library".into(), |n| n.to_string_lossy().into_owned());
+    let mut number = 0;
+    while !small.is_empty() {
+        let mut bytes = 0;
+        let mut n = 0;
+        while n < small.len() && (n == 0 || bytes + small[n].size <= LIBRARY) {
+            bytes += small[n].size;
+            n += 1;
+        }
+        let part: Vec<_> = small.drain(..n).collect();
+        let shared: Vec<_> = known.drain(..n).collect();
+        number += 1;
+        let out = dst.join(if number == 1 { format!("{title}.gcnc") } else { format!("{title} ({number}).gcnc") });
+        println!("library of {n} games: {}", out.display());
+        let mut sources = 0;
+        let mut names = HashSet::new();
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for g in part {
+            sources += g.path.metadata()?.len();
+            let mut name = g.path.strip_prefix(src).unwrap_or(&g.path).with_extension(&g.kind);
+            // A game may be there twice, plain and in a zip.
+            if !names.insert(name.to_string_lossy().to_lowercase()) {
+                name = PathBuf::from(format!("{}.{}", g.path.strip_prefix(src).unwrap_or(&g.path).display(), g.kind));
+                names.insert(name.to_string_lossy().to_lowercase());
+            }
+            files.push((name.to_string_lossy().replace('\\', "/"), g.path));
+        }
+        if !out.try_exists()? {
+            let mut tmp = tempfile::NamedTempFile::new_in(dst)?;
+            if let Err(e) = crate::solid::pack(tmp.as_file_mut(), &files, shared, threads) {
+                eprintln!("failed: {e}");
+                total.failed += n;
+                continue;
+            }
+            tmp.persist_noclobber(&out).map_err(|e| e.error)?;
+        }
+        let index = crate::collection::Index::load(&mut File::open(&out)?)?;
+        let held: u64 = (0..n).filter_map(|i| index.game_size(i)).sum();
+        if held != bytes || !index.files.iter().map(|f| &f.0).eq(files.iter().map(|f| &f.0)) {
+            eprintln!("failed: this archive already exists with other games");
+            total.failed += n;
+            continue;
+        }
+        total.raw += bytes;
+        total.files += sources;
+        total.packed += out.metadata()?.len();
+    }
+    Ok(())
+}
+
+/// `native-neuro folder <games> <archives> [threads]`: one archive per game, or per set of similar games.
 /// The games are only read. Existing archives are kept, so an interrupted run can be resumed.
 pub fn folder(args: &[String]) -> Result<()> {
     let (Some(src), Some(dst)) = (args.first(), args.get(1)) else {
-        return Err("usage: gcnc folder <games folder> <archives folder> [threads]".into());
+        return Err("usage: native-neuro folder <games folder> <archives folder> [threads]".into());
     };
     let threads = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or_else(crate::default_threads);
     if !(1..=256).contains(&threads) {
@@ -133,18 +265,20 @@ pub fn folder(args: &[String]) -> Result<()> {
     }
     let dst = Path::new(dst);
     std::fs::create_dir_all(dst)?;
-    let (mut games, mut skipped) = (Vec::<PathBuf>::new(), 0);
-    for e in std::fs::read_dir(src)? {
-        let p = e?.path();
-        let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
-        if p.is_file() && ext.is_some_and(|e| GAMES.contains(&e.as_str())) {
-            games.push(p);
-        } else {
-            skipped += 1;
-        }
+    let src = Path::new(src);
+    let (mut games, mut small, mut skipped) = (Vec::new(), Vec::new(), 0);
+    collect(src, &std::fs::canonicalize(dst)?, &mut games, &mut small, &mut skipped)?;
+    if small.len() < 2 {
+        games.extend(small.drain(..).map(|g| g.path));
     }
+    println!(
+        "{} games, {} small games for a library, {skipped} other entries ignored; comparing contents...",
+        games.len(),
+        small.len()
+    );
+    let mut total = Total::default();
+    libraries(src, dst, small, threads, &mut games, &mut total)?;
     games.sort();
-    println!("{} games, {skipped} other entries ignored; comparing contents...", games.len());
     let mut kept = Vec::new();
     let (mut all, mut sizes) = (Vec::new(), Vec::new());
     for (p, r) in games.iter().zip(crate::format::parallel_map(games.len(), threads, |i| sketch(&games[i], dst))) {
@@ -159,14 +293,18 @@ pub fn folder(args: &[String]) -> Result<()> {
     }
     let sets = cluster(&all, &sizes);
     println!("{} archives to write", sets.len());
-    let (mut raw, mut files, mut packed, mut failed) = (0u64, 0u64, 0u64, games.len() - kept.len());
+    let Total { mut raw, mut files, mut packed, mut failed } = total;
+    failed += games.len() - kept.len();
     for (k, set) in sets.iter().enumerate() {
         let mut name = kept[set[0]].file_stem().unwrap_or_default().to_os_string();
         if set.len() > 1 {
             name.push(format!(" + {}", set.len() - 1));
         }
         name.push(".gcnc");
-        let out = dst.join(name);
+        // Games of a subfolder go to the same subfolder.
+        let sub = kept[set[0]].parent().and_then(|p| p.strip_prefix(src).ok()).unwrap_or(Path::new(""));
+        std::fs::create_dir_all(dst.join(sub))?;
+        let out = dst.join(sub).join(name);
         println!("[{}/{}] {}", k + 1, sets.len(), out.display());
         if !out.try_exists()? {
             let mut args = vec!["gcnc".to_string(), "ncm".into(), out.to_string_lossy().into(), threads.to_string()];
@@ -249,5 +387,37 @@ mod tests {
             crate::collection::restore(&mut f, &mut out, Some(id), None, 2).unwrap();
             assert!(&out == x);
         }
+    }
+
+    #[test]
+    fn small_games_in_zips_join_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("Snes"), dir.path().join("out"));
+        std::fs::create_dir(&src).unwrap();
+        let game = |k: u32| -> Vec<u8> { (0..9000u32).map(|i| (i * i / (7 + k) >> 3) as u8).collect() };
+        let zip = |name: &str, x: &[u8]| crate::unzip::tests::zip(name, x, x, 0);
+        std::fs::write(src.join("A.smc"), game(1)).unwrap();
+        std::fs::write(src.join("A.zip"), zip("other.smc", &game(2))).unwrap();
+        std::fs::write(src.join("V1.5 (U).zip"), zip("Roms/b.sfc", &game(3))).unwrap();
+        // These two are not for a library, but are kept.
+        std::fs::write(src.join("C.zip"), zip("read.txt", &game(4))).unwrap();
+        let mut bad = zip("d.smc", &game(5));
+        bad[50] ^= 1;
+        std::fs::write(src.join("D.zip"), &bad).unwrap();
+        let args = [src.to_string_lossy().into_owned(), dst.to_string_lossy().into_owned(), "2".into()];
+        folder(&args).unwrap();
+        folder(&args).unwrap();
+        let out = dir.path().join("back");
+        let lib = dst.join("Snes.gcnc").to_string_lossy().into_owned();
+        crate::solid::extract_all(&[lib, out.to_string_lossy().into_owned()]).unwrap();
+        let back = |n: &str| std::fs::read(out.join(n)).unwrap();
+        assert_eq!(back("A.smc"), game(1));
+        assert_eq!(back("A.zip.smc"), game(2));
+        assert_eq!(back("V1.5 (U).sfc"), game(3));
+        let mut whole = Vec::new();
+        let mut f = File::open(dst.join("D.gcnc")).unwrap();
+        crate::collection::restore(&mut f, &mut whole, Some(0), None, 2).unwrap();
+        assert!(whole == bad);
+        assert!(dst.join("C.gcnc").exists());
     }
 }

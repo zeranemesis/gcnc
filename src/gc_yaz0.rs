@@ -170,11 +170,19 @@ const HASH_MASK: usize = HASH_SIZE - 1;
 const WINDOW_SIZE: usize = 4096;
 const WINDOW_MASK: usize = WINDOW_SIZE - 1;
 
+/// How the choices are predicted. `NEAR_SEARCH` stops after 256 candidates, `FULL_SEARCH` is the exact rule of
+/// the same Nintendo tool, and `SLIDING` that of a later one, built on zlib with a window of 4 KiB: nearest
+/// match, put off as long as the next byte starts a longer one.
+pub const NEAR_SEARCH: u8 = 0;
+pub const FULL_SEARCH: u8 = 1;
+pub const SLIDING: u8 = 2;
+
 /// Deterministic hash-chain LZ77 matcher matching Nintendo's official `yaz0enc` heuristic.
 pub struct NintendoYaz0Matcher {
     head: Vec<i32>,
     prev: Vec<i32>,
     cached_match: Option<(u16, u16)>,
+    pub mode: u8,
 }
 
 impl NintendoYaz0Matcher {
@@ -183,6 +191,7 @@ impl NintendoYaz0Matcher {
             head: vec![-1i32; HASH_SIZE],
             prev: vec![-1i32; WINDOW_SIZE],
             cached_match: None,
+            mode: NEAR_SEARCH,
         }
     }
 
@@ -250,7 +259,7 @@ impl NintendoYaz0Matcher {
         let mut cand = self.head[h];
         let mut best_len = 2usize;
         let mut best_pos = 0usize;
-        let mut chain_limit = 256usize;
+        let mut chain_limit = if self.mode == FULL_SEARCH { WINDOW_SIZE } else { 256 };
 
         while cand >= min_pos && chain_limit > 0 {
             let c = cand as usize;
@@ -294,8 +303,61 @@ impl NintendoYaz0Matcher {
         }
     }
 
+    /// Nearest of the longest matches above `best` bytes, as zlib finds it.
+    fn sliding_match(&self, raw: &[u8], pos: usize, mut best: usize) -> (u16, u16) {
+        if pos + 3 > raw.len() {
+            return (0, 0);
+        }
+        let max = (raw.len() - pos).min(273);
+        // The buffer holds two windows, and drops the first when less than a match remains ahead.
+        let base = (((pos + 276) / WINDOW_SIZE).saturating_sub(1) * WINDOW_SIZE) as i32;
+        let head = self.head[Self::hash3(raw, pos)];
+        let mut found = 0;
+        let mut cand = head;
+        for _ in 0..WINDOW_SIZE {
+            let dist = (pos as i32).wrapping_sub(cand) as usize;
+            if cand <= base || dist > WINDOW_SIZE || dist == WINDOW_SIZE && cand != head {
+                break;
+            }
+            let c = cand as usize;
+            if best < max && raw[c + best] == raw[pos + best] {
+                let l = raw[c..].iter().zip(&raw[pos..pos + max]).take_while(|(a, b)| a == b).count();
+                if l > best {
+                    (best, found) = (l, dist);
+                }
+            }
+            let next = self.prev[c & WINDOW_MASK];
+            if best == max || next >= cand {
+                break;
+            }
+            cand = next;
+        }
+        if found == 0 { (0, 0) } else { (found as u16, best as u16) }
+    }
+    fn predict_sliding(&mut self, raw: &[u8], pos: usize) -> Yaz0Token {
+        let (d, l) = self.cached_match.take().unwrap_or_else(|| self.sliding_match(raw, pos, 2));
+        if l < 3 {
+            return Yaz0Token::Literal;
+        }
+        if l < 32 && pos + 3 <= raw.len() {
+            let h = Self::hash3(raw, pos);
+            let old = std::mem::replace(&mut self.head[h], pos as i32);
+            self.prev[pos & WINDOW_MASK] = old;
+            let next = self.sliding_match(raw, pos + 1, l.into());
+            self.head[h] = old;
+            if next.1 > l {
+                self.cached_match = Some(next);
+                return Yaz0Token::Literal;
+            }
+        }
+        Yaz0Token::Match(d, l, l >= 18)
+    }
+
     /// Predict the next Nintendo Yaz0 token at `pos` (with Nintendo's 1-step `prevFlag` lookahead).
     pub fn predict_token(&mut self, raw: &[u8], pos: usize) -> Yaz0Token {
+        if self.mode == SLIDING {
+            return self.predict_sliding(raw, pos);
+        }
         if let Some((d, l)) = self.cached_match.take() {
             return Yaz0Token::Match(d, l, l >= 18);
         }
@@ -364,6 +426,27 @@ fn read_varint(src: &[u8], pos: &mut usize) -> Result<u32, String> {
 pub fn encode_token_patch(raw: &[u8], tokens: &[Yaz0Token]) -> Vec<u8> {
     let mut matcher = NintendoYaz0Matcher::new();
     encode_token_patch_with(&mut matcher, raw, tokens)
+}
+
+/// The rule that leaves the fewest corrections, and those.
+pub fn encode_best_patch(
+    matcher: &mut NintendoYaz0Matcher,
+    raw: &[u8],
+    tokens: &[Yaz0Token],
+) -> (u8, Vec<u8>) {
+    let mut best: Option<(u8, Vec<u8>)> = None;
+    for mode in [NEAR_SEARCH, FULL_SEARCH, SLIDING] {
+        if best.as_ref().is_some_and(|b| b.1.len() <= 16 + tokens.len() / 1024) {
+            break;
+        }
+        matcher.mode = mode;
+        let patch = encode_token_patch_with(matcher, raw, tokens);
+        if best.as_ref().is_none_or(|b| patch.len() < b.1.len()) {
+            best = Some((mode, patch));
+        }
+    }
+    matcher.mode = NEAR_SEARCH;
+    best.unwrap()
 }
 
 pub fn encode_token_patch_with(
@@ -507,6 +590,49 @@ pub fn reconstruct_yaz0_from_patch_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_rule_rebuilds_its_own_streams() {
+        let mut s = 7u32;
+        let mut raw = Vec::new();
+        for i in 0..60_000usize {
+            s = s.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+            let old = raw.len().saturating_sub(1 + (s >> 8) as usize % 5000);
+            raw.push(if s >> 28 != 0 && i > 9 { raw[old.max(raw.len().saturating_sub(4096)) / 3 * 3] } else { (s >> 20) as u8 & 7 });
+        }
+        let mut m = NintendoYaz0Matcher::new();
+        for mode in [NEAR_SEARCH, FULL_SEARCH, SLIDING] {
+            m.mode = mode;
+            let file = reconstruct_yaz0_from_patch_with(&mut m, &raw, &[0; 8], &[], &[]).unwrap();
+            let mut parsed = parse_yaz0(&file).unwrap();
+            assert_eq!(parsed.raw, raw);
+            let (_, patch) = encode_best_patch(&mut m, &raw, &parsed.tokens);
+            assert!(patch.len() < 1000, "mode {mode}: {}", patch.len());
+            // Odd choices are kept too.
+            for t in parsed.tokens.iter_mut().step_by(97) {
+                if let Yaz0Token::Match(_, l, f) = t {
+                    if *l > 20 {
+                        (*l, *f) = (*l - 1, true);
+                    }
+                }
+            }
+            let mut size = 0;
+            parsed.tokens.retain(|t| {
+                size += if let Yaz0Token::Match(_, l, _) = t { usize::from(*l) } else { 1 };
+                true
+            });
+            let part = &raw[..size.min(raw.len())];
+            if size <= raw.len() {
+                let file = encode_yaz0_from_tokens(part, &[0; 8], &parsed.tokens, &[]);
+                if let Some(p) = file.ok().and_then(|f| parse_yaz0(&f)) {
+                    let (mode, patch) = encode_best_patch(&mut m, &p.raw, &p.tokens);
+                    m.mode = mode;
+                    let back = reconstruct_yaz0_from_patch_with(&mut m, &p.raw, &[0; 8], &patch, &[]).unwrap();
+                    assert!(parse_yaz0(&back).unwrap().tokens == p.tokens);
+                }
+            }
+        }
+    }
     use crate::gc_disc;
 
     #[test]

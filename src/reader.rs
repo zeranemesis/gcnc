@@ -76,8 +76,27 @@ fn read_raw_record(f: &mut File, idx: &Index, j: usize) -> R<Vec<u8>> {
     Ok(data)
 }
 
-fn block(f: &mut File, idx: &Index, j: usize, ws: &mut mix::Workspace) -> R<Vec<u8>> {
-    cached_block(f, idx, j, ws, None)
+fn block(f: &mut File, idx: &Index, j: usize, ws: &mut mix::Workspace, shared: &mut LruCache) -> R<Vec<u8>> {
+    cached_block(f, idx, j, ws, None, shared)
+}
+/// Memory for blocks that several records refer to.
+const SHARED_BYTES: usize = 8 << 20;
+/// Make sure that a block that others refer to is in `shared`.
+fn load_shared(f: &mut File, idx: &Index, id: usize, ws: &mut mix::Workspace, shared: &mut LruCache) -> R<()> {
+    if shared.touch_and_get(id).is_some() {
+        return Ok(());
+    }
+    let r = &idx.records[id];
+    let packed = read_raw_record(f, idx, id)?;
+    if matches!(packed.first(), Some(9 | 12 | 15 | 16 | 20 | 22 | 23 | 24)) {
+        return Err("nested reference not allowed".into());
+    }
+    let raw = mix::decode(ws, &packed, r.n)?;
+    if Sha256::digest(&raw)[..] != r.raw {
+        return Err("shared block checksum".into());
+    }
+    shared.insert(id, raw);
+    Ok(())
 }
 fn cached_block(
     f: &mut File,
@@ -85,27 +104,21 @@ fn cached_block(
     j: usize,
     ws: &mut mix::Workspace,
     cache: Option<&LruCache>,
+    shared: &mut LruCache,
 ) -> R<Vec<u8>> {
     let r = &idx.records[j];
     let data = read_raw_record(f, idx, j)?;
-    let x = if matches!(data.first(), Some(20 | 22)) {
+    let x = if matches!(data.first(), Some(20 | 22 | 23)) {
         let rid = crate::ncm::parse_base_ref(&data, j)?;
         let rr = &idx.records[rid];
-        if rr.n > (2 << 20) || r.n > (2 << 20) {
+        if rr.n.max(r.n) > crate::ncm::base_limit(data[0]) {
             return Err("oversized NCM base reference".into());
         }
         if let Some(raw) = cache.and_then(|c| c.get_slice(rid)) {
             mix::decode_ncm_base(ws, &data, raw, r.n)?
         } else {
-            let packed = read_raw_record(f, idx, rid)?;
-            if matches!(packed.first(), Some(9 | 12 | 15 | 16 | 20 | 22)) {
-                return Err("nested NCM base not allowed".into());
-            }
-            let raw = mix::decode(ws, &packed, rr.n)?;
-            if Sha256::digest(&raw)[..] != rr.raw {
-                return Err("NCM base checksum".into());
-            }
-            mix::decode_ncm_base(ws, &data, &raw, r.n)?
+            load_shared(f, idx, rid, ws, shared)?;
+            mix::decode_ncm_base(ws, &data, shared.get_slice(rid).ok_or("missing base")?, r.n)?
         }
     } else if matches!(data.first(), Some(15 | 16)) {
         let rid = crate::neural::reference(&data, j)?;
@@ -138,23 +151,19 @@ fn cached_block(
             return Err("bad neural base".into());
         }
         crate::neural::restore_patch(&data, &raw, r.n)?
-    } else if data.first() == Some(&9) {
+    } else if matches!(data.first(), Some(9 | 24)) {
         let rec = mix::parse_recipe(&data)?;
         let mut raw = Vec::with_capacity(rec.raw_len);
-        for &ref_id in &rec.refs {
-            if ref_id >= j {
+        for part in &rec.parts {
+            if part.id >= j {
                 return Err("invalid recipe reference".into());
             }
-            let rr = &idx.records[ref_id];
-            let sub_packed = read_raw_record(f, idx, ref_id)?;
-            if sub_packed.first().is_some_and(|b| matches!(b, 9 | 20 | 22)) {
-                return Err("nested recipe not allowed".into());
+            if let Some(block) = cache.and_then(|c| c.get_slice(part.id)) {
+                rec.append(&mut raw, part, block)?;
+            } else {
+                load_shared(f, idx, part.id, ws, shared)?;
+                rec.append(&mut raw, part, shared.get_slice(part.id).ok_or("missing block")?)?;
             }
-            let sub = mix::decode(ws, &sub_packed, rr.n)?;
-            if Sha256::digest(&sub)[..] != rr.raw {
-                return Err("decoded checksum".into());
-            }
-            raw.extend_from_slice(&sub);
         }
         mix::finish_recipe(ws, &rec, &raw, r.n)?
     } else {
@@ -285,8 +294,9 @@ fn workers(file: &File, index: &Arc<Index>) -> Vec<Worker> {
             .name("gcnc-read".into())
             .spawn(move || {
                 let mut ws = mix::Workspace::default();
+                let mut shared = LruCache::new(SHARED_BYTES);
                 while let Ok((id, reply)) = rx.recv() {
-                    let _ = reply.send(block(&mut f, &ix, id, &mut ws));
+                    let _ = reply.send(block(&mut f, &ix, id, &mut ws, &mut shared));
                 }
             })
         else {
@@ -308,6 +318,7 @@ pub struct Reader {
     starts: Vec<u64>,
     ws: mix::Workspace,
     lru: LruCache,
+    shared: LruCache,
     last: u64,
     streak: usize,
     #[cfg(not(target_arch = "wasm32"))]
@@ -367,8 +378,9 @@ impl Reader {
                 .name("gcnc-prefetch".into())
                 .spawn(move || {
                     let mut ws = mix::Workspace::default();
+                    let mut shared = LruCache::new(SHARED_BYTES);
                     while let Ok(j) = inbox.recv() {
-                        if let Ok(v) = block(&mut background, &copy, j, &mut ws) {
+                        if let Ok(v) = block(&mut background, &copy, j, &mut ws, &mut shared) {
                             if send.send((j, v)).is_err() {
                                 break;
                             }
@@ -387,6 +399,7 @@ impl Reader {
             starts,
             ws: mix::Workspace::default(),
             lru: LruCache::new(cache_bytes),
+            shared: LruCache::new(SHARED_BYTES),
             last: 0,
             streak: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -472,7 +485,10 @@ impl Reader {
                 let remote: Option<R<Vec<u8>>> = None;
                 let x = match remote {
                     Some(result) => result?,
-                    None => cached_block(&mut self.f, &self.ix, j, &mut self.ws, Some(&self.lru))?,
+                    None => {
+                        let (ix, ws) = (&self.ix, &mut self.ws);
+                        cached_block(&mut self.f, ix, j, ws, Some(&self.lru), &mut self.shared)?
+                    }
                 };
                 self.lru.insert(j, x);
             } else {

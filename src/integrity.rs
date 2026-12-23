@@ -113,7 +113,11 @@ pub(crate) fn verify_file(mut f: &mut File, expected: Option<&str>) -> Result<St
     let t = crate::default_threads();
     if collection::detect(&mut f)? {
         let ix = Index::load(&mut f)?;
-        for id in 0..ix.files.len() {
+        let done = crate::solid::visit(&ix, f, t, &|_, _| Ok(()))?;
+        if !done.is_empty() {
+            println!("{} library games verified", done.len());
+        }
+        for id in (0..ix.files.len()).filter(|id| !done.contains(id)) {
             let mut out = check(None)?;
             ix.restore(&mut f, &mut out, id, None, t)?;
             out.finish(id)?;

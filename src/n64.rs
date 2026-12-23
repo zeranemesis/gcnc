@@ -8,6 +8,7 @@ use crate::disc_lz;
 use crate::mio0::{self, Layout, SlideMatcher};
 use crate::refpack;
 use crate::rnc;
+use crate::studio_lz;
 use crate::zlib_repack::{self as deflate, GzipMatcher};
 
 /// Order of the bytes in a dump. Content decides: file extensions are often wrong.
@@ -80,7 +81,7 @@ const REFPACK: u8 = 0x40;
 /// Largest decompressed asset accepted.
 const MAX_RAW: usize = 8 << 20;
 /// Shorter gaps between two streams stay in their segment as literal items.
-const MAX_GAP: usize = 2048;
+const MAX_GAP: usize = 16 << 10;
 /// Target raw size of a segment (one neural block).
 const SEGMENT: usize = 1 << 20;
 /// In collections, segments may end from this size on, at a boundary chosen by content.
@@ -110,7 +111,7 @@ enum Frame {
     Lz11Pad = 12,
     /// DEFLATE without any header (Banjo-Tooie, Conker, `CSO` discs).
     Deflate = 13,
-    /// See `disc_lz`, and `refpack` when the patch starts with `REFPACK`.
+    /// See `disc_lz`, `refpack` when the patch starts with `REFPACK`, and `studio_lz`.
     Disc = 14,
     /// RNC ProPack, both methods.
     Rnc = 15,
@@ -156,6 +157,7 @@ enum Stream {
     Deflate(deflate::RawDeflate, Vec<u8>),
     Disc(disc_lz::Stream),
     Rnc(rnc::Stream),
+    Studio(studio_lz::Stream),
     RefPack(refpack::Stream),
 }
 
@@ -174,6 +176,7 @@ impl Asset {
             Stream::Disc(s) => &s.raw,
             Stream::Rnc(s) => &s.raw,
             Stream::RefPack(s) => &s.raw,
+            Stream::Studio(s) => &s.raw,
         }
     }
 }
@@ -183,6 +186,7 @@ fn is_candidate(x: &[u8], i: usize) -> bool {
     match x[i] {
         b'M' => x[i..].starts_with(b"MIO0"),
         b'R' => x[i..].starts_with(b"RNC"),
+        b'C' | b'G' => studio_lz::is_magic(&x[i..]),
         0x10 | 0x11 | 0x90 | 0x91 if refpack::is_magic(&x[i..]) => true,
         b'Y' => x[i..].starts_with(b"Yay0") || x[i..].starts_with(b"Yaz0"),
         0x11 => matches!(x.get(i + 1), Some(0x72 | 0x73)),
@@ -328,10 +332,30 @@ fn nitro_at(x: &[u8], i: usize) -> Option<Asset> {
     })
 }
 
+/// Cheap test for the formats of `studio_lz`. The one without a magic number is aligned in its image, and
+/// starts with a literal.
+#[inline(always)]
+fn studio_at(x: &[u8], i: usize) -> bool {
+    match x[i] {
+        b'C' | b'G' if studio_lz::is_magic(&x[i..]) => true,
+        b => i % 4 == 0 && b & 7 == 1 && x[i + 3] < 4 && x[i + 4] < 128 && (b > 0x80 || x[i + 1..i + 4] != [0; 3]),
+    }
+}
+
+fn studio_asset(x: &[u8], i: usize) -> Option<Asset> {
+    let s = if studio_at(x, i) { studio_lz::at(&x[i..])? } else { return None };
+    Some(Asset { frame: Frame::Disc, len: s.len, stream: Stream::Studio(s) })
+}
+
 /// The container at `x[i..]`, if there is one worth isolating.
 fn asset_at(x: &[u8], i: usize, order: Order) -> Option<Asset> {
     // These two have a magic number on every console.
     let sure = x[i] == b'R' || refpack::is_magic(&x[i..]);
+    if matches!(order, Order::Disc | Order::Nitro) {
+        if let Some(a) = studio_asset(x, i) {
+            return Some(a);
+        }
+    }
     if order == Order::Nitro && !sure {
         return nitro_at(x, i);
     }
@@ -361,7 +385,7 @@ fn asset_at(x: &[u8], i: usize, order: Order) -> Option<Asset> {
     let min = match a.stream {
         Stream::Slide(_) | Stream::Disc(_) => MIN_SLIDE,
         // A checksum proves even a short stream.
-        Stream::Rnc(_) | Stream::RefPack(_) => MIN_RNC,
+        Stream::Rnc(_) | Stream::RefPack(_) | Stream::Studio(_) => MIN_RNC,
         Stream::Deflate(..) if matches!(a.frame, Frame::Gzip | Frame::Zlib) => MIN_SLIDE,
         Stream::Deflate(..) => MIN_DEFLATE,
     };
@@ -408,6 +432,9 @@ fn scan_with(x: &[u8], threads: usize, find: &(impl Fn(&[u8], usize) -> Option<A
 /// codes prove it.
 pub fn disc_segments(x: &[u8], multi: bool, threads: usize) -> Vec<(usize, usize)> {
     let found = scan_with(x, threads, &|x, i| {
+        if let Some(a) = studio_asset(x, i) {
+            return Some(a);
+        }
         let likely = match x[i] {
             0x1F | 0x78 | b'R' | 0x10 | 0x11 | 0x90 | 0x91 if is_candidate(x, i) => true,
             _ => deflate::looks_like_deflate(x, i),
@@ -552,6 +579,7 @@ pub struct N64Workspace {
     disc: disc_lz::Workspace,
     rnc: rnc::Packer,
     refpack: refpack::Packer,
+    studio: studio_lz::Workspace,
 }
 
 /// Encoder settings that worked for the previous asset: slide, DEFLATE, DS slide, RNC.
@@ -565,6 +593,7 @@ fn encode_asset(ws: &mut N64Workspace, a: &Asset, hint: &mut Hint) -> Vec<u8> {
         }
         Stream::Slide(p) => mio0::encode_patch(&mut ws.slide, p, &mut hint.0),
         Stream::Disc(s) => disc_lz::encode_patch(&mut ws.disc, s),
+        Stream::Studio(s) => studio_lz::encode_patch(&mut ws.studio, s),
         // Refused when it is no smaller than the stream.
         Stream::Rnc(s) => {
             rnc::encode_patch(&mut ws.rnc, s, &mut hint.3).unwrap_or_else(|| vec![0; a.len])
@@ -608,6 +637,9 @@ fn decode_asset(
     if frame == Frame::Disc {
         if patch.first() == Some(&REFPACK) {
             return refpack::decode(&mut ws.refpack, raw, &patch[1..]);
+        }
+        if studio_lz::is_patch(patch) {
+            return studio_lz::decode(&mut ws.studio, raw, patch);
         }
         return disc_lz::decode(&mut ws.disc, raw, patch);
     }
@@ -663,6 +695,7 @@ pub fn unpack(ws: &mut N64Workspace, original: &[u8], order: Order) -> Option<(V
                 // The patch comes from comparing these tokens with the same model as the decoder's,
                 // so running it again would only cost time.
                 Stream::Disc(s) => disc_lz::original(s) == x[i..i + a.len],
+                Stream::Studio(s) => studio_lz::original(s) == x[i..i + a.len],
                 Stream::Rnc(s) => rnc::original(s).is_some_and(|y| y == x[i..i + a.len]),
                 Stream::RefPack(s) => refpack::original(s).is_some_and(|y| y == x[i..i + a.len]),
                 _ => decode_asset(ws, a.frame, a.raw(), &p).is_ok_and(|y| y == x[i..i + a.len]),

@@ -441,6 +441,8 @@ pub struct Ncm5Workspace {
     long: Vec<[u32; 4]>,
     short: Vec<[u32; 4]>,
     tiny: Vec<u32>,
+    /// Sound streams of the block.
+    tracks: Vec<crate::tracks::Track>,
     buf: Vec<u8>,
 }
 
@@ -456,10 +458,12 @@ struct Dims {
     hash: u32,
 }
 fn dims(n: usize, total: usize) -> Dims {
+    // Long blocks hold a library of small games and deserve larger tables.
+    let most = if n > 2 << 20 { 23 } else { 21 };
     let lg = |x: usize| usize::BITS - x.max(1).leading_zeros();
     Dims {
-        row: lg(n).clamp(12, 21) - 5, // rows of 16 bytes
-        hash: lg(total).clamp(12, 22) - 5, // buckets of 4
+        row: lg(n).clamp(12, most) - 5, // rows of 16 bytes
+        hash: lg(total).clamp(12, most.max(22)) - 5, // buckets of 4
     }
 }
 
@@ -530,6 +534,7 @@ impl Ncm5Workspace {
             long: Vec::new(),
             short: Vec::new(),
             tiny: Vec::new(),
+            tracks: Vec::new(),
             buf: Vec::new(),
         }
     }
@@ -708,6 +713,8 @@ pub(crate) enum Mode {
     /// Prediction errors of plain samples.
     Pcm(Layout),
     Voice(Codec),
+    /// Streams with known tables, listed in the workspace.
+    Dsp,
 }
 
 /// Bytes in the longest ADPCM frame.
@@ -715,7 +722,7 @@ const FRAME: usize = 32;
 const TAPS: usize = 32;
 
 /// Quantizer steps of IMA ADPCM, growing by about 10% each.
-static STEPS: [i32; 89] = {
+pub(crate) const STEPS: [i32; 89] = {
     let mut t = [0i32; 89];
     // 7 * 1.1^i in Q16.
     let mut v: u64 = 7 << 16;
@@ -1244,12 +1251,16 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
         Mode::Voice(codec) => Some(Voice::new(codec)),
         _ => None,
     };
+    let mut follow = match mode {
+        Mode::Dsp => Some(crate::follow::Follow::new(std::mem::take(&mut ws.tracks))),
+        _ => None,
+    };
     let (mut fast, mut calm, mut just) = (0u32, 0u32, 0u32); // sizes of the last errors
     let mut heard = start; // bytes before this one went through `wave` or `voice`
 
     while pos < end {
         let rel = pos - start;
-        if I::ENC && ((rel == 16_384 && n >= 32_768) || (rel == 65_536 && n >= 131_072)) {
+        if I::ENC && n <= 2 << 20 && ((rel == 16_384 && n >= 32_768) || (rel == 65_536 && n >= 131_072)) {
             if io.len() * 100 >= rel * 99
                 && (rel == 65_536 || crate::asset_filter::is_incompressible_fast(&buf[pos..]))
             {
@@ -1352,11 +1363,28 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
         ];
         let el = if expected.is_some() { len_bucket(mlen) } else { 0 };
         let mut ebyte = expected.map_or(0, |e| e as u32 | 256);
+        let mut turned = false;
         let mut c0 = 1u32;
         let mut phase = (b1 >> 4) as usize;
         let mut column = (s1 as usize >> 6 | (rel & 1) << 2) << 8;
+        let mut sound = false;
         match mode {
             Mode::Plain => {}
+            Mode::Dsp => {
+                let f = follow.as_mut().unwrap();
+                f.catch_up(&buf[start..], rel);
+                sound = f.seek(rel);
+                if sound {
+                    turned = f.low_first();
+                    if turned {
+                        ebyte = expected.map_or(0, |e| u32::from(e.rotate_left(4)) | 256);
+                    }
+                    if !f.header() {
+                        f.aim();
+                    }
+                    (ctx, phase, column) = f.contexts(mix_ctx, volume);
+                }
+            }
             Mode::Ima => {
                 heard = heard.max(pos.saturating_sub(64));
                 while heard < pos {
@@ -1408,21 +1436,31 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
                 (ctx, phase, column) = v.contexts();
             }
         }
-        let cal = match &voice {
-            Some(v) => ((v.expect + 40) as usize / 20).min(3) << 8,
-            None => (b1 as usize >> 6) << 8,
+        let cal = match (&voice, &follow) {
+            (Some(v), _) => ((v.expect + 40) as usize / 20).min(3) << 8,
+            (_, Some(f)) if sound => ((f.expect + 40) as usize / 20).min(3) << 8,
+            _ => (b1 as usize >> 6) << 8,
         };
         lits += 1;
         let rate_of = |shift: u32, limit: u32| (65536 / ((lits >> shift) + 6).min(limit)) as u16;
         let (slow, r1, r0) = (rate_of(5, 256), rate_of(3, 16), rate_of(2, 16));
         let rates = [r1, slow, slow, slow, slow, slow, slow, r0];
         let d1 = (b1 as usize) << 8;
-        let sym = if I::ENC { buf[pos] as u32 } else { 0 };
+        let turn = if turned { 4 } else { 0 };
+        let sym = if I::ENC { u32::from(buf[pos].rotate_left(turn)) } else { 0 };
         for low in 0..2u32 {
             if low == 1 {
                 if let Some(v) = voice.as_mut().filter(|v| !v.header()) {
                     v.nibble(c0 & 15);
                     (ctx, phase, column) = v.contexts();
+                }
+            }
+            if low == 1 && sound {
+                let f = follow.as_mut().unwrap();
+                if !f.header() {
+                    f.nibble(c0 & 15);
+                    f.aim();
+                    (ctx, phase, column) = f.contexts(mix_ctx, volume);
                 }
             }
             if low == 1 && mode == Mode::Ima {
@@ -1511,10 +1549,20 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
                 ws.rows[i].bytes()[at[i]..at[i] + 16].copy_from_slice(&row[i]);
             }
         }
-        let byte = c0 as u8;
+        let byte = (c0 as u8).rotate_left(turn);
         if let Some(v) = voice.as_mut() {
             v.byte(byte, back(v.codec.frame()) as u8, true);
             heard = pos + 1;
+        }
+        if let Some(f) = follow.as_mut() {
+            if sound {
+                if f.header() {
+                    f.head(byte);
+                } else {
+                    f.nibble(c0 & 15);
+                }
+            }
+            f.done();
         }
         if mode == Mode::Ima {
             wave.push(c0 & 15);
@@ -1563,7 +1611,12 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
                 }
             }
         }
-        let (np, nl) = probe(ws, &buf[..pos], pos, sh, mlen < 16);
+        // Repeated sound starts with a frame, and short repeats are chance.
+        let (np, nl) = match &follow {
+            Some(f) if sound && !f.ends() => (0, 0),
+            Some(_) if sound => Some(probe(ws, &buf[..pos], pos, sh, mlen < 16)).filter(|m| m.1 >= 12).unwrap_or((0, 0)),
+            _ => probe(ws, &buf[..pos], pos, sh, mlen < 16),
+        };
         if nl > mlen || (nl != 0 && mlen == 0) {
             mpos = np;
             mlen = nl;
@@ -1656,6 +1709,7 @@ impl Mode {
             }
             Self::Voice(Codec::Adx { stereo }) => 96 + u8::from(stereo),
             Self::Voice(Codec::Dtk) => 98,
+            Self::Dsp => 99,
             Self::Voice(Codec::Blind { size }) => 92 + size,
         }
     }
@@ -1670,6 +1724,7 @@ impl Mode {
             })),
             96 | 97 => Some(Self::Voice(Codec::Adx { stereo: id == 97 })),
             98 => Some(Self::Voice(Codec::Dtk)),
+            99 => Some(Self::Dsp),
             100 | 101 => Some(Self::Voice(Codec::Blind { size: id - 92 })),
             _ => None,
         }
@@ -1845,6 +1900,17 @@ fn hears_ima(x: &[u8]) -> bool {
 
 /// Encode Record 21 (`[21, filter, payload]`), or Record 3 (uniform) / Record 0 (stored).
 pub fn encode_record(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool) -> Vec<u8> {
+    encode_heard(ws, x, ctr, &[])
+}
+
+/// Whether the sound streams make up enough of a block of `n` bytes to follow them.
+pub fn worth_following(tracks: &[crate::tracks::Track], n: usize) -> bool {
+    let sound = tracks.iter().map(|t| t.len).sum::<u64>();
+    sound >= 2048 && sound * 8 >= n as u64
+}
+
+/// The same, with the sound streams found in `x`.
+pub fn encode_heard(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool, tracks: &[crate::tracks::Track]) -> Vec<u8> {
     let stored = || {
         let mut s = Vec::with_capacity(x.len() + 1);
         s.push(0);
@@ -1860,6 +1926,14 @@ pub fn encode_record(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool) -> Vec<u8> {
     if x.len() < 64 || crate::ncm::is_truly_random(x) {
         return stored();
     }
+    if worth_following(tracks, x.len()) {
+        ws.tracks = tracks.to_vec();
+        let payload = encode_as(ws, x, &[], Mode::Dsp);
+        let notes = crate::tracks::write(tracks);
+        if !payload.is_empty() && payload.len() + notes.len() + 2 < x.len() {
+            return [&[21, Mode::Dsp.id()], &notes[..], &payload].concat();
+        }
+    }
     let (filter, buf, mode) = code_filter(ws, x, ctr);
     let payload = encode_as(ws, buf.as_deref().unwrap_or(x), &[], mode);
     if payload.is_empty()
@@ -1871,6 +1945,15 @@ pub fn encode_record(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 2);
     out.extend_from_slice(&[21, filter]);
     out.extend_from_slice(&payload);
+    out
+}
+
+/// Encode a block of up to 8 MiB as Record 21 or 0, without looking for sound or code.
+pub fn encode_long(ws: &mut Ncm5Workspace, x: &[u8]) -> Vec<u8> {
+    let payload = encode_as(ws, x, &[], Mode::Plain);
+    let coded = !payload.is_empty() && payload.len() + 2 < x.len();
+    let mut out = if coded { vec![21, 0] } else { vec![0] };
+    out.extend_from_slice(if coded { &payload } else { x });
     out
 }
 
@@ -1913,7 +1996,13 @@ const MAX_BASED: usize = 2 << 20;
 
 /// Decode the body of Record 21 (after the kind byte).
 pub fn decode_record(ws: &mut Ncm5Workspace, data: &[u8], n: usize) -> Result<Vec<u8>, String> {
-    let (&filter, payload) = data.split_first().ok_or("short NCM5 record")?;
+    let (&filter, mut payload) = data.split_first().ok_or("short NCM5 record")?;
+    ws.tracks.clear();
+    if filter == Mode::Dsp.id() {
+        let (tracks, size) = crate::tracks::read(payload, n).ok_or("bad sound streams")?;
+        ws.tracks = tracks;
+        payload = &payload[size..];
+    }
     finish(filter, payload, n, |p, mode| decode_as(ws, p, n, &[], mode))
 }
 
@@ -1927,6 +2016,7 @@ pub fn decode_base_record(
     if data.len() < 7 || data[0] != 22 || n > MAX_BASED || base.len() > MAX_BASED {
         return Err("bad NCM5 base record".into());
     }
+    ws.tracks.clear();
     let filtered = match (data[5], Mode::from_id(data[5])) {
         (0, _) => None,
         (_, Some(mode)) => mode.arrange(base, false),
@@ -2077,7 +2167,7 @@ mod tests {
         let mut seed = 5;
         let mut x = sample(20_000);
         x.extend((0..6000).map(|i| if i % 700 < 350 { 0x80 } else { noise(&mut seed) | 0x70 }));
-        for mode in (1..=255).filter_map(Mode::from_id) {
+        for mode in (1..=255).filter_map(Mode::from_id).filter(|m| *m != Mode::Dsp) {
             for n in [1, 2, 3, 26_000] {
                 let y = mode.arrange(&x[..n], false);
                 let packed = encode_as(&mut ws, y.as_deref().unwrap_or(&x[..n]), &[], mode);
@@ -2089,6 +2179,23 @@ mod tests {
             let mut junk = vec![mode.id()];
             junk.extend((0..3000).map(|_| noise(&mut seed)));
             decode_record(&mut ws, &junk, 9000).unwrap();
+        }
+        // Sound streams that were announced where there is no sound.
+        use crate::tracks::{Kind, Track};
+        let table: [i16; 16] = std::array::from_fn(|i| (i as i16 * 4001).wrapping_mul(if i % 2 == 0 { 1 } else { -1 }));
+        let track = |at, len, phase, step, kind| Track { at, len, phase, step, kind };
+        let tracks = [
+            track(100, 9000, 3, 9000, Kind::Dsp(vec![table])),
+            track(9101, 7000, 5, 512, Kind::Dsp(vec![table, [i16::MIN; 16]])),
+            track(17_000, 8999, 1, 64, Kind::Ima { channels: 2 }),
+        ];
+        for keep in 0..=3 {
+            let rec = encode_heard(&mut ws, &x, false, &tracks[..keep]);
+            assert!(rec[0] == 0 || decode_record(&mut ws, &rec[1..], x.len()).unwrap() == x);
+            let mut junk = vec![Mode::Dsp.id()];
+            junk.extend(crate::tracks::write(&tracks[..keep]));
+            junk.extend((0..3000).map(|_| noise(&mut seed)));
+            decode_record(&mut ws, &junk, x.len()).unwrap();
         }
     }
 

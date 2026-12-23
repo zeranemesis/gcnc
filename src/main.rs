@@ -27,6 +27,7 @@ fn print_usage() {
     eprintln!("  native-neuro decompress <input.gcnc> <output> [threads]");
     eprintln!("  native-neuro read <input.gcnc> <output> <offset> <length> [threads] [game_id]");
     eprintln!("  native-neuro folder <games folder> <archives folder> [threads]  (groups similar games, resumable)");
+    eprintln!("  native-neuro extract-all <archive.gcnc> <folder> [threads]");
     eprintln!("  native-neuro groups <game1> <game2> ...");
     eprintln!("  native-neuro protect-strong <archive> <output.gcr>");
     eprintln!("  native-neuro protect <archive> <output.gcr>");
@@ -124,6 +125,7 @@ fn main() {
             | "read"
             | "groups"
             | "folder"
+            | "extract-all"
             | "protect-strong"
             | "protect"
             | "repair"
@@ -153,6 +155,12 @@ fn main() {
     }
 
     match args[1].as_str() {
+        "extract-all" => {
+            if let Err(e) = gcnc_core::solid::extract_all(&args[2..]) {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
+        }
         "folder" => {
             if let Err(e) = gcnc_core::grouping::folder(&args[2..]) {
                 eprintln!("Error: {e}");

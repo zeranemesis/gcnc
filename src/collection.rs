@@ -122,7 +122,7 @@ fn directory_hash(dir: &[u8], magic: &[u8; 4]) -> [u8; 32] {
         .finalize()
         .into()
 }
-fn hash(x: &[u8]) -> [u8; 32] {
+pub(crate) fn hash(x: &[u8]) -> [u8; 32] {
     Sha256::digest(x).into()
 }
 fn put(d: &mut Vec<u8>, n: usize) -> Result<()> {
@@ -176,7 +176,7 @@ fn record_stat_kind(data: &[u8], needs_ctr: &mut bool, needs_v4: &mut bool) -> u
     }
 }
 
-fn hash_piece(slice: &[u8]) -> [u8; 32] {
+pub(crate) fn hash_piece(slice: &[u8]) -> [u8; 32] {
     // Fast-path exact 1 MiB all-zero chunk (extremely common in Wii/3DS/GC padding).
     if slice.len() == (1 << 20) && slice.first() == Some(&0) && slice.last() == Some(&0) {
         if slice.chunks_exact(8).all(|c| c == [0u8; 8]) {
@@ -1183,6 +1183,52 @@ pub(crate) struct Index {
     pub(crate) files: Vec<(String, Vec<usize>)>,
     pub(crate) records: Vec<Record>,
 }
+/// Writes the records of a `GC14` archive one by one, then its directory.
+pub(crate) struct Writer<'a> {
+    dst: std::io::BufWriter<&'a mut File>,
+    records: Vec<u8>,
+    count: usize,
+}
+impl<'a> Writer<'a> {
+    pub(crate) fn new(dst: &'a mut File) -> Result<Self> {
+        let mut dst = std::io::BufWriter::with_capacity(256 * 1024, dst);
+        dst.write_all(V14)?;
+        Ok(Self { dst, records: Vec::new(), count: 0 })
+    }
+    /// Number of the new record: `data` stands for `n` bytes of hash `raw`.
+    pub(crate) fn record(&mut self, data: &[u8], n: usize, raw: [u8; 32]) -> Result<usize> {
+        put(&mut self.records, data.len())?;
+        put(&mut self.records, n)?;
+        self.records.extend(hash(data));
+        self.records.extend(raw);
+        self.dst.write_all(data)?;
+        self.count += 1;
+        Ok(self.count - 1)
+    }
+    pub(crate) fn finish(mut self, files: &[(&str, Vec<usize>)]) -> Result<()> {
+        let mut dir = Vec::new();
+        put(&mut dir, files.len())?;
+        for (name, ids) in files {
+            put(&mut dir, name.len())?;
+            dir.extend(name.as_bytes());
+            put(&mut dir, ids.len())?;
+            for &id in ids {
+                put(&mut dir, id)?;
+            }
+        }
+        put(&mut dir, self.count)?;
+        dir.extend(&self.records);
+        if dir.len() > MAX_DIR {
+            return Err("directory exceeds 256 MiB".into());
+        }
+        self.dst.write_all(&dir)?;
+        self.dst.write_all(&(dir.len() as u64).to_le_bytes())?;
+        self.dst.write_all(&directory_hash(&dir, V14))?;
+        self.dst.flush()?;
+        Ok(())
+    }
+}
+
 impl Index {
     pub(crate) fn load(f: &mut File) -> Result<Self> {
         f.rewind()?;
@@ -1345,9 +1391,9 @@ impl Index {
                 let mut data = vec![0; r.size];
                 f.read_exact(&mut data)?;
                 cursor = r.at + r.size as u64;
-                if matches!(data.first(), Some(20 | 22)) {
+                if matches!(data.first(), Some(20 | 22 | 23)) {
                     let rid = crate::ncm::parse_base_ref(&data, rec_id)?;
-                    if self.records[rid].n > (2 << 20) || r.n > (2 << 20) {
+                    if self.records[rid].n.max(r.n) > crate::ncm::base_limit(data[0]) {
                         return Err("oversized NCM base reference".into());
                     }
                     pinned_bases.insert(rid);
@@ -1367,9 +1413,9 @@ impl Index {
                     if !shared_cache.contains(rid) {
                         recipe_refs.push(rid);
                     }
-                } else if data.first() == Some(&9) {
+                } else if matches!(data.first(), Some(9 | 24)) {
                     let parsed = mix::parse_recipe(&data)?;
-                    for &rid in &parsed.refs {
+                    for rid in parsed.parts.iter().map(|p| p.id) {
                         if rid >= rec_id {
                             return Err("invalid recipe reference".into());
                         }
@@ -1396,7 +1442,7 @@ impl Index {
                     let mut buf = vec![0; rr.size];
                     f.read_exact(&mut buf)?;
                     cursor = rr.at + rr.size as u64;
-                    if matches!(buf.first(), Some(9 | 12 | 15 | 16 | 20 | 22)) {
+                    if matches!(buf.first(), Some(9 | 12 | 15 | 16 | 20 | 22 | 23 | 24)) {
                         return Err("nested recipe not allowed".into());
                     }
                     ref_packed.push(buf);
@@ -1432,7 +1478,7 @@ impl Index {
                 std::cmp::Reverse(match d[0] {
                     5 => r.n * 16,
                     19..=22 => r.n * 6,
-                    8 | 9 => r.n * 2,
+                    8 | 9 | 24 => r.n * 2,
                     0 | 3 | 7 => 0,
                     10 => r.size.saturating_mul(2),
                     4 => r.n / 4,
@@ -1452,7 +1498,7 @@ impl Index {
                     }
                     let raw = if let Some(ready) = batch_refs_ref.get(&rec_id) {
                         ready.clone()
-                    } else if matches!(bytes[0], 20 | 22) {
+                    } else if matches!(bytes[0], 20 | 22 | 23) {
                         let rid = crate::ncm::parse_base_ref(bytes, rec_id)?;
                         let base = batch_refs_ref
                             .get(&rid)
@@ -1472,16 +1518,16 @@ impl Index {
                         } else {
                             crate::neural::restore_patch(bytes, base, r.n)?
                         }
-                    } else if bytes[0] == 9 {
+                    } else if matches!(bytes[0], 9 | 24) {
                         let parsed = mix::parse_recipe(bytes)?;
                         let mut assembled = Vec::with_capacity(parsed.raw_len);
-                        for &rid in &parsed.refs {
-                            let part = batch_refs_ref
-                                .get(&rid)
+                        for part in &parsed.parts {
+                            let block = batch_refs_ref
+                                .get(&part.id)
                                 .map(Vec::as_slice)
-                                .or_else(|| cache_ref.get_slice(rid))
+                                .or_else(|| cache_ref.get_slice(part.id))
                                 .ok_or("missing recipe chunk in cache")?;
-                            assembled.extend_from_slice(part);
+                            parsed.append(&mut assembled, part, block)?;
                         }
                         mix::finish_recipe(ws, &parsed, &assembled, r.n)?
                     } else {
@@ -1794,7 +1840,8 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
     } else {
         2 << 20
     };
-    let raw_merge_max = if small_mem { 512 << 10 } else { 1 << 20 };
+    // Unpacked data goes to blocks of this size, whatever the size of the files.
+    let pool_block = if small_mem { 1 << 20 } else { 2 << 20 };
     let base_pool_cap: usize = if small_mem { 8 << 20 } else { 128 << 20 };
 
     // In multi-game mode, pre-learn unambiguous neighbor relationships across all games so
@@ -1881,6 +1928,9 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
 
     let mut originals = Vec::with_capacity(inputs.len());
     let mut ids: HashMap<ChunkKey, usize> = HashMap::new();
+    // Places of the unpacked pieces, and records that a recipe cannot refer to.
+    let mut pooled: HashMap<ChunkKey, mix::Part> = HashMap::new();
+    let mut nested: HashSet<usize> = HashSet::new();
     let mut records = Vec::new();
     let mut games = Vec::new();
 
@@ -1917,6 +1967,8 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
         } else {
             None
         };
+        // Sound streams, which may go on in the next window.
+        let mut tracks: Vec<crate::tracks::Track> = Vec::new();
         let mut n64 = None;
         let mut ctr = file_map.as_ref().is_some_and(|m| m.ctr);
         let mut remaining = size;
@@ -1945,6 +1997,11 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
             } else {
                 map.split_disc(&x, multi, threads);
             }
+            tracks.retain(|t| t.at + t.len > offset);
+            tracks.extend(crate::tracks::find(&x, offset));
+            tracks.sort_by_key(|t| t.at);
+            tracks = crate::tracks::separate(tracks);
+            let window_start = offset;
             offset += x.len() as u64;
 
             // Automatic bijective detection of top-level & embedded Yaz0 / LZ11 / LZ10 / zlib streams!
@@ -1984,145 +2041,164 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                             .iter()
                             .map(|sp| hash_piece(&rec.raw[sp.start..sp.end]))
                             .collect();
-                        Some((i, orig_key, rec, packed_patch, sub_pieces, sub_keys))
+                        let heard = crate::tracks::find(&rec.raw, 0);
+                        Some((i, orig_key, rec, packed_patch, sub_pieces, sub_keys, heard))
                     },
                 );
-                let mut valid: Vec<_> = unpacked.into_iter().flatten().collect();
+                let valid: Vec<_> = unpacked.into_iter().flatten().collect();
                 if !valid.is_empty() {
-                    // Count global frequency of unpacked sub-chunks across all containers in this batch
-                    // so shared sub-chunks stay globally deduplicated while unique runs coalesce up to 1 MiB!
-                    let mut raw_freq: HashMap<ChunkKey, u32> = HashMap::new();
-                    for (_, _, _, _, sub_pieces, sub_keys) in &valid {
-                        for (sp, &sk) in sub_pieces.iter().zip(sub_keys) {
-                            *raw_freq.entry((sk, sp.end - sp.start)).or_insert(0) += 1;
-                        }
+                    // Every new piece goes once to a pool, in long blocks that small files share.
+                    struct Item {
+                        file: usize,
+                        at: usize,
+                        len: usize,
+                        key: [u8; 32],
                     }
-                    for (_, _, rec, _, sub_pieces, sub_keys) in &mut valid {
-                        if sub_pieces.len() <= 1 {
-                            continue;
-                        }
-                        let mut merged_p: Vec<assets::Piece> = Vec::with_capacity(sub_pieces.len());
-                        let mut merged_k: Vec<Option<[u8; 32]>> =
-                            Vec::with_capacity(sub_pieces.len());
-                        let mut prev_uniq = false;
-                        for (sp, sk) in sub_pieces.drain(..).zip(sub_keys.drain(..)) {
-                            let ck = (sk, sp.end - sp.start);
-                            let is_uniq = !ids.contains_key(&ck)
-                                && raw_freq.get(&ck).copied().unwrap_or(0) == 1;
-                            if is_uniq && prev_uniq {
-                                if let Some(last) = merged_p.last_mut() {
-                                    if sp.start == last.end && sp.end - last.start <= raw_merge_max
-                                    {
-                                        last.end = sp.end;
-                                        *merged_k.last_mut().unwrap() = None;
-                                        continue;
-                                    }
-                                }
-                            }
-                            merged_p.push(sp);
-                            merged_k.push(Some(sk));
-                            prev_uniq = is_uniq;
-                        }
-                        let final_k: Vec<[u8; 32]> = merged_p
-                            .iter()
-                            .zip(merged_k)
-                            .map(|(sp, ok)| {
-                                ok.unwrap_or_else(|| hash_piece(&rec.raw[sp.start..sp.end]))
-                            })
-                            .collect();
-                        *sub_pieces = merged_p;
-                        *sub_keys = final_k;
-                    }
-
                     #[derive(Clone, Copy)]
-                    enum PlanRef {
-                        Existing(u32),
+                    enum Place {
+                        Known(mix::Part),
                         New(usize),
                     }
-                    let mut new_raw_map: HashMap<ChunkKey, usize> = HashMap::new();
-                    let mut new_raws: Vec<(usize, usize, [u8; 32], usize)> = Vec::new();
-                    let mut plans: Vec<Vec<PlanRef>> = Vec::with_capacity(valid.len());
-                    for (v_idx, (_, _, _, _, sub_pieces, sub_keys)) in valid.iter().enumerate() {
-                        let mut refs = Vec::with_capacity(sub_pieces.len());
-                        for (sp_idx, (sp, &sk)) in sub_pieces.iter().zip(sub_keys).enumerate() {
-                            let slen = sp.end - sp.start;
-                            if let Some(&id) = ids.get(&(sk, slen)) {
-                                refs.push(PlanRef::Existing(id as u32));
-                            } else if let Some(&ni) = new_raw_map.get(&(sk, slen)) {
-                                refs.push(PlanRef::New(ni));
-                            } else {
-                                let ni = new_raws.len();
-                                new_raw_map.insert((sk, slen), ni);
-                                new_raws.push((v_idx, sp_idx, sk, slen));
-                                refs.push(PlanRef::New(ni));
+                    let mut items: Vec<Item> = Vec::new();
+                    let mut met: HashMap<ChunkKey, usize> = HashMap::new();
+                    let mut plans: Vec<Vec<Place>> = Vec::with_capacity(valid.len());
+                    for (file, (_, _, _, _, pieces, piece_keys, _)) in valid.iter().enumerate() {
+                        let places = pieces.iter().zip(piece_keys).map(|(p, &key)| {
+                            let ck = (key, p.end - p.start);
+                            // The engine finds shorter repeats by itself.
+                            let alone = ck.1 < 256;
+                            if !alone {
+                                if let Some(&part) = pooled.get(&ck) {
+                                    return Place::Known(part);
+                                }
+                                if let Some(&id) = ids.get(&ck).filter(|id| !nested.contains(id)) {
+                                    return Place::Known(mix::Part { id, at: 0, len: ck.1 });
+                                }
+                                if let Some(&item) = met.get(&ck) {
+                                    return Place::New(item);
+                                }
+                                met.insert(ck, items.len());
                             }
+                            items.push(Item { file, at: p.start, len: ck.1, key });
+                            Place::New(items.len() - 1)
+                        });
+                        plans.push(places.collect());
+                    }
+                    const LARGE: usize = 512 << 10;
+                    let mut blocks: Vec<Vec<usize>> = Vec::new();
+                    let mut room = 0;
+                    for (i, item) in items.iter().enumerate() {
+                        // A large file on its own learns better alone. Codec 5 holds rows of small files.
+                        let large = |k: usize| {
+                            let rec = &valid[items[k].file].2;
+                            rec.codec != 5 && rec.raw.len() >= LARGE
+                        };
+                        let turn = i > 0 && items[i - 1].file != item.file && (large(i) || large(i - 1));
+                        if item.len > room || turn {
+                            blocks.push(Vec::new());
+                            room = pool_block.max(item.len);
                         }
-                        plans.push(refs);
+                        blocks.last_mut().unwrap().push(i);
+                        room -= item.len;
                     }
 
-                    // Compress all candidate new raw sub-chunks in parallel with 100% pure-neural NCM (Record 21).
-                    // Strictly Record 21/3/0 (never Record 22) to guarantee 1-hop DAG for Record 9 recipes!
-                    let mut compressed_new: Vec<([u8; 32], Vec<u8>, [u64; 8])> =
-                        Vec::with_capacity(new_raws.len());
-                    for rbatch in batches(&new_raws, small_mem, false, |&(_, _, _, slen)| slen) {
-                        let rres = format::parallel_map_with_state(
-                            rbatch.len(),
-                            threads,
-                            crate::ncm5::Ncm5Workspace::new,
-                            |ws, j| {
-                                let (v_idx, sp_idx, _, _) = rbatch[j];
-                                let raw = &valid[v_idx].2.raw;
-                                let sp = &valid[v_idx].4[sp_idx];
-                                let sl = &raw[sp.start..sp.end];
-                                let data = crate::ncm5::encode_record(ws, sl, ctr);
-                                let sf =
-                                    if data[0] == 21 && sl.len() >= 1024 && sl.len() <= (2 << 20) {
-                                        crate::ncm::super_features(sl)
-                                    } else {
-                                        [0; 8]
-                                    };
-                                (hash(&data), data, sf)
-                            },
-                        );
-                        compressed_new.extend(rres);
+                    // Bytes of a block, with the sound in it.
+                    let gather = |block: &[usize]| {
+                        let mut raw = Vec::new();
+                        let mut heard: Vec<crate::tracks::Track> = Vec::new();
+                        let mut k = 0;
+                        while k < block.len() {
+                            let first = &items[block[k]];
+                            let mut end = first.at;
+                            while let Some(next) = block.get(k).map(|&i| &items[i]) {
+                                if next.file != first.file || next.at != end {
+                                    break;
+                                }
+                                end += next.len;
+                                k += 1;
+                            }
+                            let file = &valid[first.file];
+                            for mut t in crate::tracks::clip(&file.6, first.at as u64..end as u64) {
+                                t.at += raw.len() as u64;
+                                heard.push(t);
+                            }
+                            raw.extend_from_slice(&file.2.raw[first.at..end]);
+                        }
+                        heard.truncate(crate::tracks::MAX_TRACKS);
+                        (raw, heard)
+                    };
+                    struct Packed {
+                        data: Vec<u8>,
+                        hash: [u8; 32],
+                        raw: [u8; 32],
+                        n: usize,
+                        sf: [u64; 8],
                     }
+                    let size = |block: &Vec<usize>| block.iter().map(|&i| items[i].len).sum::<usize>();
+                    let compress = |list: &[&Vec<usize>]| {
+                        let mut out = Vec::with_capacity(list.len());
+                        for batch in batches(list, small_mem, false, |b| size(b)) {
+                            out.extend(format::parallel_map_with_state(
+                                batch.len(),
+                                threads,
+                                crate::ncm5::Ncm5Workspace::new,
+                                |ws, j| {
+                                    let (raw, heard) = gather(batch[j]);
+                                    let data = crate::ncm5::encode_heard(ws, &raw, ctr, &heard);
+                                    let similar = data[0] == 21 && (1024..=2 << 20).contains(&raw.len());
+                                    let sf = if similar { crate::ncm::super_features(&raw) } else { [0; 8] };
+                                    let hash = hash(&data);
+                                    Packed { data, hash, raw: hash_piece(&raw), n: raw.len(), sf }
+                                },
+                            ));
+                        }
+                        out
+                    };
+                    let mut packed = compress(&blocks.iter().collect::<Vec<_>>());
 
-                    // Exact fixed-point net-size gate: accept a container ONLY if neural repacking
-                    // strictly shrinks total archive size (guaranteed zero regression!).
-                    let mut accepted = vec![true; valid.len()];
-                    let mut active_rc = vec![0usize; new_raws.len()];
+                    // A container stays as it is when unpacking saves less than 5%. Each item costs its
+                    // share of its block, divided among the containers that use it.
+                    let mut cost = vec![0u64; items.len()];
+                    for (block, p) in blocks.iter().zip(&packed) {
+                        for &i in block {
+                            cost[i] = items[i].len as u64 * (p.data.len() as u64 + 72) * 16 / p.n as u64;
+                        }
+                    }
+                    let mut accepted: Vec<bool> = plans.iter().map(|p| p.len() <= mix::MAX_PARTS).collect();
+                    let mut users = vec![0u64; items.len()];
                     loop {
-                        active_rc.fill(0);
-                        for (v_idx, refs) in plans.iter().enumerate() {
-                            if accepted[v_idx] {
-                                for &pr in refs {
-                                    if let PlanRef::New(ni) = pr {
-                                        active_rc[ni] += 1;
-                                    }
+                        users.fill(0);
+                        for (places, _) in plans.iter().zip(&accepted).filter(|p| *p.1) {
+                            for place in places {
+                                if let Place::New(i) = *place {
+                                    users[i] += 1;
                                 }
                             }
                         }
                         let mut changed = false;
-                        for (v_idx, (orig_i, _, _, packed_patch, _, _)) in valid.iter().enumerate()
-                        {
-                            if !accepted[v_idx] {
+                        for (file, v) in valid.iter().enumerate() {
+                            if !accepted[file] {
                                 continue;
                             }
-                            let pt = &map.parts[*orig_i];
-                            let orig_len = pt.end - pt.start;
-                            let rec9_bytes = 18 + packed_patch.len() + plans[v_idx].len() * 4;
-                            let mut net_cost = rec9_bytes;
-                            for &pr in &plans[v_idx] {
-                                if let PlanRef::New(ni) = pr {
-                                    let rc = active_rc[ni].max(1);
-                                    let chunk_cost = compressed_new[ni].1.len() + 72;
-                                    net_cost += chunk_cost.div_ceil(rc);
+                            let old = map.parts[v.0].end - map.parts[v.0].start;
+                            let mut new = 0;
+                            let mut last = None;
+                            for place in &plans[file] {
+                                let next = match *place {
+                                    Place::New(i) => {
+                                        new += cost[i] / users[i];
+                                        Some(i)
+                                    }
+                                    Place::Known(_) => None,
+                                };
+                                if next.is_none() || last.map(|i| i + 1) != next {
+                                    new += 12 * 16;
                                 }
+                                last = next;
                             }
-                            // Require a real net savings (>=5% vs raw container) so unpacking beats
-                            // compressing the container directly with NCM's 2 MiB neural window.
-                            if rec9_bytes > orig_len || net_cost * 100 >= orig_len * 95 {
-                                accepted[v_idx] = false;
+                            let new = 18 + v.3.len() + new as usize / 16;
+                            if new * 100 >= old * 95 {
+                                accepted[file] = false;
                                 changed = true;
                             }
                         }
@@ -2131,36 +2207,52 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                         }
                     }
 
-                    // Commit & write ONLY new raw sub-chunks used by accepted containers.
-                    let mut committed_new_id: Vec<Option<u32>> = vec![None; new_raws.len()];
-                    for (ni, ((v_idx, sp_idx, sk, slen), (packed, data, sf))) in
-                        new_raws.into_iter().zip(compressed_new).enumerate()
-                    {
-                        if active_rc[ni] == 0 {
-                            continue;
+                    // Blocks without the items of refused containers.
+                    let mut again = Vec::new();
+                    for (b, block) in blocks.iter_mut().enumerate() {
+                        let before = block.len();
+                        block.retain(|&i| users[i] > 0);
+                        if block.len() < before && !block.is_empty() {
+                            again.push(b);
                         }
-                        let next = ids.len();
-                        ids.insert((sk, slen), next);
-                        committed_new_id[ni] = Some(next as u32);
-                        match data[0] {
+                    }
+                    let redone = compress(&again.iter().map(|&b| &blocks[b]).collect::<Vec<_>>());
+                    for (b, p) in again.into_iter().zip(redone) {
+                        packed[b] = p;
+                    }
+
+                    let mut parts: Vec<Option<mix::Part>> = vec![None; items.len()];
+                    for (block, p) in blocks.iter().zip(packed).filter(|b| !b.0.is_empty()) {
+                        let id = ids.len();
+                        let mut at = 0;
+                        for &i in block {
+                            let part = mix::Part { id, at, len: items[i].len };
+                            parts[i] = Some(part);
+                            pooled.entry((items[i].key, part.len)).or_insert(part);
+                            at += part.len;
+                        }
+                        // Every record needs a key of its own.
+                        let mut ck = (p.raw, p.n);
+                        while ids.contains_key(&ck) {
+                            ck.0[31] = ck.0[31].wrapping_add(1);
+                            ck.1 |= 1 << (usize::BITS - 1);
+                        }
+                        ids.insert(ck, id);
+                        match p.data[0] {
                             21 => stats[0] += 1,
                             3 => stats[4] += 1,
                             _ => stats[5] += 1,
                         }
-                        put(&mut records, data.len())?;
-                        put(&mut records, slen)?;
-                        records.extend(packed);
-                        records.extend(sk);
-                        dst.write_all(&data)?;
+                        put(&mut records, p.data.len())?;
+                        put(&mut records, p.n)?;
+                        records.extend(p.hash);
+                        records.extend(p.raw);
+                        dst.write_all(&p.data)?;
 
-                        // Also register unpacked Record 21 raw chunks in similarity base pool!
-                        if data[0] == 21
-                            && sf != [0; 8]
-                            && slen <= (2 << 20)
-                            && slen <= base_pool_cap / 2
-                        {
-                            let rid32 = next as u32;
-                            while base_pool_bytes + slen > base_pool_cap {
+                        // Other blocks may look like this one.
+                        if p.sf != [0; 8] && p.n <= base_pool_cap / 2 {
+                            let rid32 = id as u32;
+                            while base_pool_bytes + p.n > base_pool_cap {
                                 let Some((old_id, old_sf, old_len)) = base_order.pop_front() else {
                                     break;
                                 };
@@ -2172,62 +2264,78 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                                     }
                                 }
                             }
-                            let sp = &valid[v_idx].4[sp_idx];
-                            base_pool.insert(rid32, valid[v_idx].2.raw[sp.start..sp.end].to_vec());
-                            base_pool_bytes += slen;
-                            base_order.push_back((rid32, sf, slen));
-                            for (k, &f) in sf.iter().enumerate() {
+                            base_pool.insert(rid32, gather(block).0);
+                            base_pool_bytes += p.n;
+                            base_order.push_back((rid32, p.sf, p.n));
+                            for (k, &f) in p.sf.iter().enumerate() {
                                 sim_tables[k].insert(f, rid32);
                             }
                         }
                     }
 
-                    // Assemble & write accepted Record 9 recipes (all refs strictly < recipe_id).
-                    for (v_idx, (orig_i, orig_key, rec, packed_patch, sub_pieces, _)) in
-                        valid.into_iter().enumerate()
-                    {
-                        let pt = &map.parts[orig_i];
-                        let orig_len = pt.end - pt.start;
-                        // The original bytes may also exist as a raw chunk committed just above.
-                        if !accepted[v_idx] || ids.contains_key(&(orig_key, orig_len)) {
+                    // Recipes, after the blocks that they refer to.
+                    for (file, (orig_i, orig_key, rec, packed_patch, ..)) in valid.iter().enumerate() {
+                        let orig_len = map.parts[*orig_i].end - map.parts[*orig_i].start;
+                        if !accepted[file] || ids.contains_key(&(*orig_key, orig_len)) {
                             continue;
                         }
-                        let mut final_refs = Vec::with_capacity(plans[v_idx].len());
-                        for (sp_idx, &pr) in plans[v_idx].iter().enumerate() {
-                            let id = match pr {
-                                PlanRef::Existing(id) => {
-                                    shared_bytes +=
-                                        (sub_pieces[sp_idx].end - sub_pieces[sp_idx].start) as u64;
-                                    id
+                        let mut list: Vec<mix::Part> = Vec::new();
+                        for place in &plans[file] {
+                            let part = match *place {
+                                Place::Known(part) => {
+                                    shared_bytes += part.len as u64;
+                                    part
                                 }
-                                PlanRef::New(ni) => {
-                                    if active_rc[ni] > 1 {
-                                        shared_bytes += (sub_pieces[sp_idx].end
-                                            - sub_pieces[sp_idx].start)
-                                            as u64;
+                                Place::New(i) => {
+                                    if users[i] > 1 {
+                                        shared_bytes += items[i].len as u64;
                                     }
-                                    committed_new_id[ni].unwrap()
+                                    parts[i].unwrap()
                                 }
                             };
-                            final_refs.push(id);
+                            match list.last_mut() {
+                                Some(l) if l.id == part.id && l.at + l.len == part.at => l.len += part.len,
+                                _ => list.push(part),
+                            }
                         }
-                        let data = mix::assemble_recipe_record(
+                        let data = mix::assemble_sliced_recipe(
                             rec.codec,
                             rec.raw.len(),
                             rec.patch.len(),
-                            &packed_patch,
-                            &final_refs,
+                            packed_patch,
+                            &list,
                         );
-                        let packed = hash(&data);
-                        let next = ids.len();
-                        ids.insert((orig_key, orig_len), next);
+                        let id = ids.len();
+                        ids.insert((*orig_key, orig_len), id);
+                        nested.insert(id);
                         stats[3] += 1;
                         put(&mut records, data.len())?;
                         put(&mut records, orig_len)?;
-                        records.extend(packed);
+                        records.extend(hash(&data));
                         records.extend(orig_key);
                         dst.write_all(&data)?;
                     }
+                }
+            }
+
+            // Plain files that were already met inside a container.
+            if !multi {
+                for (pt, &key) in map.parts.iter().zip(&keys) {
+                    let ck = (key, pt.end - pt.start);
+                    let Some(part) = pooled.get(&ck).filter(|p| p.len >= 16384 && !ids.contains_key(&ck)) else {
+                        continue;
+                    };
+                    let mut data = vec![23];
+                    data.extend((part.id as u32).to_le_bytes());
+                    data.extend((part.at as u32).to_le_bytes());
+                    let id = ids.len();
+                    ids.insert(ck, id);
+                    nested.insert(id);
+                    put(&mut records, data.len())?;
+                    put(&mut records, ck.1)?;
+                    records.extend(hash(&data));
+                    records.extend(key);
+                    dst.write_all(&data)?;
                 }
             }
 
@@ -2453,6 +2561,12 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                                     return (hash(&out), out);
                                 }
                             }
+                            let range = window_start + pt.start as u64..window_start + pt.end as u64;
+                            let heard = crate::tracks::clip(&tracks, range);
+                            if crate::ncm5::worth_following(&heard, slice.len()) {
+                                let rec = crate::ncm5::encode_heard(ws, slice, ctr, &heard);
+                                return (hash(&rec), rec);
+                            }
                             if let Some((base_id, hits)) = wave_bases[wi] {
                                 if let Some(base) = bp_ref.get(&base_id) {
                                     if let Some(based) = crate::ncm5::encode_base_record(
@@ -2559,6 +2673,9 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                     records.extend(packed);
                     records.extend(key);
                     dst.write_all(&data)?;
+                    if !matches!(data[0], 0 | 3 | 21) {
+                        nested.insert(rec_id);
+                    }
 
                     // Register standalone Record 21 blocks from Wave 2 into similarity base pool.
                     let sf = sfs[j];
@@ -3146,8 +3263,12 @@ mod tests {
         let mut ws = mix::Workspace::default();
         let unp = mix::unpack_container(&mut ws, &yaz0, Container::Yaz0).unwrap();
         assert_eq!(unp.raw, raw_payload);
-        let rec9 = mix::encode_recipe_record(&mut ws, unp.codec, unp.raw.len(), &unp.patch, &[0]);
-        assert_eq!(rec9[0], 9);
+        let rec9 = {
+            let patch = mix::compress_recipe_patch(&mut ws, &unp.patch);
+            let part = mix::Part { id: 0, at: 0, len: unp.raw.len() };
+            mix::assemble_sliced_recipe(unp.codec, unp.raw.len(), unp.patch.len(), &patch, &[part])
+        };
+        assert_eq!(rec9[0], 24);
         let parsed9 = mix::parse_recipe(&rec9).unwrap();
         let rebuilt = mix::finish_recipe(&mut ws, &parsed9, &unp.raw, yaz0.len()).unwrap();
         assert_eq!(rebuilt, yaz0);
@@ -3170,7 +3291,11 @@ mod tests {
         let unp_lz = mix::unpack_container(&mut ws, &cprs_stream, Container::Lz11).unwrap();
         assert_eq!(unp_lz.raw, raw_payload);
         let rec9_lz =
-            mix::encode_recipe_record(&mut ws, unp_lz.codec, unp_lz.raw.len(), &unp_lz.patch, &[0]);
+            {
+            let patch = mix::compress_recipe_patch(&mut ws, &unp_lz.patch);
+            let part = mix::Part { id: 0, at: 0, len: unp_lz.raw.len() };
+            mix::assemble_sliced_recipe(unp_lz.codec, unp_lz.raw.len(), unp_lz.patch.len(), &patch, &[part])
+        };
         let parsed9_lz = mix::parse_recipe(&rec9_lz).unwrap();
         let rebuilt_lz =
             mix::finish_recipe(&mut ws, &parsed9_lz, &unp_lz.raw, cprs_stream.len()).unwrap();
@@ -3602,7 +3727,7 @@ mod shared_tests {
                 for r in &index.records {
                     f.seek(SeekFrom::Start(r.at)).unwrap();
                     let mut head = [0; 2];
-                    if f.read_exact(&mut head).is_ok() && head == [9, 5] {
+                    if f.read_exact(&mut head).is_ok() && head == [24, 5] {
                         recipes += 1;
                     }
                 }

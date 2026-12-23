@@ -301,7 +301,8 @@ impl Lz11Matcher {
         }
     }
 
-    fn predict_token(&self, raw: &[u8], pos: usize, min_dist: usize) -> Lz11Token {
+    /// Longest match of the window. Some encoders keep the nearest one, others the `far`thest.
+    fn predict_token(&self, raw: &[u8], pos: usize, min_dist: usize, far: bool) -> Lz11Token {
         if pos < min_dist || pos + 3 > raw.len() {
             return Lz11Token::Literal;
         }
@@ -312,7 +313,7 @@ impl Lz11Matcher {
         let mut cand = self.head[h];
         let mut best_len = 2usize;
         let mut best_pos = 0usize;
-        let mut steps = 64usize;
+        let mut steps = if far { WINDOW_SIZE } else { 64 };
 
         let b0 = raw[pos];
         let b1 = raw[pos + 1];
@@ -339,10 +340,10 @@ impl Lz11Matcher {
                     while l < max_len && raw[c + l] == raw[pos + l] {
                         l += 1;
                     }
-                    if l > best_len {
+                    if l > best_len || far && l == best_len {
                         best_len = l;
                         best_pos = c;
-                        if best_len >= 272 || best_len == max_len {
+                        if !far && (best_len >= 272 || best_len == max_len) {
                             break;
                         }
                     }
@@ -406,13 +407,21 @@ fn read_varint(src: &[u8], pos: &mut usize) -> Result<u32, String> {
 
 /// Encode metadata (prefix, flags, tail) + sparse token-override patch for LZ11.
 pub fn encode_patch_with(matcher: &mut Lz11Matcher, parsed: &Lz11Parsed) -> Vec<u8> {
+    let near = encode_patch_mode(matcher, parsed, false);
+    if near.len() < 64 + parsed.prefix.len() + parsed.tail.len() + parsed.tokens.len() / 64 {
+        return near;
+    }
+    let far = encode_patch_mode(matcher, parsed, true);
+    if far.len() < near.len() { far } else { near }
+}
+fn encode_patch_mode(matcher: &mut Lz11Matcher, parsed: &Lz11Parsed, far: bool) -> Vec<u8> {
     matcher.reset();
     let vram_safe = !parsed
         .tokens
         .iter()
         .any(|t| matches!(t, Lz11Token::Match(1, _, _)));
     let min_dist = if vram_safe { 2 } else { 1 };
-    let flags = u8::from(parsed.ext_header) | (u8::from(vram_safe) << 1);
+    let flags = u8::from(parsed.ext_header) | (u8::from(vram_safe) << 1) | (u8::from(far) << 2);
     let mut patch = Vec::with_capacity(64 + parsed.tail.len() + parsed.tokens.len() / 8);
     patch.push(parsed.prefix.len() as u8);
     patch.extend_from_slice(&parsed.prefix);
@@ -425,7 +434,7 @@ pub fn encode_patch_with(matcher: &mut Lz11Matcher, parsed: &Lz11Parsed) -> Vec<
     let mut skip_run = 0u32;
 
     for &actual in &parsed.tokens {
-        let pred = matcher.predict_token(raw, rpos, min_dist);
+        let pred = matcher.predict_token(raw, rpos, min_dist, far);
         if actual == pred {
             skip_run += 1;
         } else {
@@ -491,6 +500,7 @@ pub fn reconstruct_from_patch_with(
     let flags = patch[ppos];
     let ext_header = (flags & 1) != 0;
     let min_dist = if (flags & 2) != 0 { 2 } else { 1 };
+    let far = flags & 4 != 0;
     ppos += 1;
     let tail_len = u32::from_le_bytes(patch[ppos..ppos + 4].try_into().unwrap()) as usize;
     ppos += 4;
@@ -509,7 +519,7 @@ pub fn reconstruct_from_patch_with(
     };
 
     while rpos < raw.len() {
-        let pred = matcher.predict_token(raw, rpos, min_dist);
+        let pred = matcher.predict_token(raw, rpos, min_dist, far);
         let tok = if let Some(0) = next_override {
             if ppos >= patch.len() {
                 return Err("Truncated LZ11 override tag".into());
@@ -583,6 +593,12 @@ mod tests {
 
     #[test]
     fn cprs_and_raw_lz11_bit_exact_roundtrip() {
+        for far in [false, true] {
+            roundtrip(far);
+        }
+    }
+
+    fn roundtrip(far: bool) {
         let mut raw = Vec::new();
         for i in 0..512u32 {
             raw.extend_from_slice(b"darc_SEGA_3DS_Model_Block_012345");
@@ -595,7 +611,7 @@ mod tests {
         let mut rpos = 0;
         let mut step_num = 0usize;
         while rpos < raw.len() {
-            let mut tok = m.predict_token(&raw, rpos, 2);
+            let mut tok = m.predict_token(&raw, rpos, 2, far);
             // Inject deliberate non-canonical override every 23 tokens
             if step_num % 23 == 7 {
                 tok = Lz11Token::Literal;
@@ -622,7 +638,7 @@ mod tests {
         assert_eq!(parsed.raw, raw);
         let patch = encode_patch_with(&mut m, &parsed);
         assert!(
-            patch.len() < encoded.len() / 4,
+            patch.len() < encoded.len() / 4 && patch[1 + prefix.len()] >> 2 == u8::from(far),
             "patch too large: {}",
             patch.len()
         );

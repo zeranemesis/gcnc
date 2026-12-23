@@ -1665,8 +1665,17 @@ pub fn encode_base_record(
 }
 
 /// Base of a Record 20 (v4) or 22 (v5): both store it right after the kind byte.
+/// Largest block that a record of this kind may refer to.
+pub fn base_limit(kind: u8) -> usize {
+    if kind == 23 {
+        crate::solid::MAX_BLOCK
+    } else {
+        2 << 20
+    }
+}
+
 pub fn parse_base_ref(data: &[u8], rec_id: usize) -> Result<usize, String> {
-    if data.len() < 7 || !matches!(data[0], 20 | 22) {
+    if data.len() < 7 || !matches!(data[0], 20 | 22 | 23) {
         return Err("invalid NCM base record".into());
     }
     let rid = u32::from_le_bytes(data[1..5].try_into().unwrap()) as usize;
