@@ -20,6 +20,42 @@ Moyenne simple, avec la 0.26 :
 Les archives de ce tirage ont été relues par le programme à la création, mais les jeux n'ont pas été extraits un par un.
 Dans les jeux les moins réduits, ce sont surtout des vidéos (Bink, VX, MODS) et du son déjà compressés avec perte.
 
+## Nouveau depuis la 0.25 : Nintendo 3DS
+
+1. **Archives des studios** (`src/studio_lz.rs`), déballées puis reconstruites à l'octet près : Level-5 (Inazuma Eleven), Good-Feel
+   (Kirby's Extra Epic Yarn) et CRI `CRILAYLA` (Mario & Sonic). Le programme d'origine est rejoué : aucune correction n'a été
+   nécessaire sur 8,4 millions de choix Level-5 et 3,5 millions de choix Good-Feel ; environ un choix sur 500 pour CRI.
+2. **Yaz0 et LZ11** : trois autres programmes d'origine sont reconnus (Mario Kart 7, Zelda A Link Between Worlds, Kirby Planet Robobot).
+3. **Blocs communs** : les fichiers déballés d'un jeu partagent des blocs de 2 Mio, au lieu d'un petit bloc chacun.
+4. **Son** : les flux DSP et IMA qui ont un en-tête (3DS, Wii, DS) sont suivis par leur décodeur exact et trois neurones linéaires.
+
+Quatre jeux entiers, une mesure par jeu et par version, à la suite sur un Intel N100 (4 cœurs), lecture sur le disque réseau. « Avant »
+est la 0.26 sans ces changements. Les jeux sont restitués à l'octet près par les deux versions. La taille d'origine compte le
+remplissage vide de la cartouche. La mesure « Avant » de Mario Party vient d'une série prise plus tôt le même jour.
+
+| Jeu | Original (Mo) | Avant (Mo) | **Maintenant (Mo)** | Économie | Compression | Extraction |
+|---|---:|---:|---:|---:|---:|---:|
+| Zelda - A Link Between Worlds | 1073.7 | 474.1 | **397.1** | 63.0 % | 803.7 → 598.8 s | 273.5 → 276.9 s |
+| Mario & Sonic - Rio 2016 | 1073.7 | 681.2 | **569.6** | 46.9 % | 645.9 → 563.9 s | 265.2 → 251.4 s |
+| Mario Party - The Top 100 | 536.9 | 264.6 | **256.5** | 52.2 % | 347.5 → 290.4 s | 144.3 → 127.9 s |
+| Kirby Battle Royale | 536.9 | 250.3 | **238.2** | 55.6 % | 128.4 → 113.4 s | 49.0 → 51.3 s |
+
+## Nouveau depuis la 0.25 : bibliothèques de petits jeux
+
+`native-neuro folder` met les petits jeux (NES, SNES, Game Boy, Mega Drive…, 4 Mio au plus) dans une seule archive, les jeux semblables
+côte à côte dans de longs blocs. Les jeux dans un `.zip` sont acceptés : l'archive garde le jeu, pas le zip. Les sous-dossiers sont lus.
+`native-neuro extract-all <archive> <dossier>` rend tous les jeux.
+
+| Dossier | Jeux | Taille des jeux (Mo) | Fichiers sources (Mo) | **Archive (Mo)** | Économie sur les jeux | Économie sur les fichiers |
+|---|---:|---:|---:|---:|---:|---:|
+| NES (`.nes`) | 3 537 | 723.9 | 723.9 | **139.0** | 80.8 % | 80.8 % |
+| SNES (`.zip`) | 954 | 1 547.6 | 909.4 | **751.7** | 51.4 % | 17.3 % |
+
+Les 3 537 jeux NES ont été extraits et comparés aux originaux : tous identiques. Ce dossier contient beaucoup de versions d'un même jeu
+(régions, traductions, modifications), d'où ce résultat. Sur la SNES, la plupart des jeux
+n'ont qu'une version, et beaucoup de cartouches sont déjà compressées. Six jeux trop gros ou sans extension ont leur propre archive.
+À quatre fils, la création avec contrôle a pris 4 minutes pour la NES et 20 pour la SNES.
+
 ## Nouveau depuis la 0.25 : flux RNC
 
 Les flux **RNC ProPack** (méthodes 1 et 2), courants sur Nintendo 64, sont déballés puis reconstruits à l'octet près
@@ -115,5 +151,5 @@ l'octet près par les deux versions.
 ## Limites
 
 - Metroid Prime 2 (LZO), Viewtiful Joe et Sonic Riders gardent leurs données compressées telles quelles.
-- Les 115 tests passent avec AVX2 et sans AVX2 sous Windows x64. Les chemins ARM NEON, WebAssembly et les versions 32 bits n'ont pas été exécutés.
+- Les 126 tests passent avec AVX2 et sans AVX2 sous Windows x64. Les chemins ARM NEON, WebAssembly et les versions 32 bits n'ont pas été exécutés.
 - Les autres limites de la 0.24 restent valables.

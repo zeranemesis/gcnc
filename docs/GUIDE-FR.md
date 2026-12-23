@@ -53,7 +53,8 @@ Pour exiger l’empreinte du premier PC sur le deuxième, remplacez les 64 carac
 | Mode | Fonction |
 |---|---|
 | ncm | Mode par défaut, 100 % neuronal (GC14, lecteur 0.26 ou plus récent). Accepte aussi un jeu dans un .zip ou un disque GameCube .gcz ou .rvz : l’archive garde le jeu, pas son enveloppe. |
-| folder | Tout un dossier : `native-neuro folder <jeux> <archives> [threads]`. Regroupe les jeux proches, reprend après une interruption, ne modifie pas la source. |
+| folder | Tout un dossier, sous-dossiers compris : `native-neuro folder <jeux> <archives> [threads]`. Regroupe les jeux proches, reprend après une interruption, ne modifie pas la source. Les petits jeux (NES, SNES, Game Boy, Mega Drive…), même en .zip, vont ensemble dans une seule archive. |
+| extract-all | Tous les jeux d’une archive : `native-neuro extract-all <archive> <dossier> [threads]`. Ne remplace jamais un fichier existant. |
 | auto | Sélection par bloc entre réseau logistique à entrées éparses, prédiction d’octets, modèle contextuel dense et stockage brut. Fenêtre de 8 Mio si le fichier dépasse 1 536 Mio ou si le programme est 32 bits. |
 | compact | Même décodeur, fenêtres de 8 Mio. Choix conseillé sur PC à faible mémoire et utilisé pour la création sur Android. La segmentation peut limiter la reconnaissance des vidéos. |
 | library | Bibliothèque autonome. Partage de blocs entre jeux, découpage selon le contenu et index par jeu. |
