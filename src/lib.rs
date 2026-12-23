@@ -33,11 +33,13 @@ mod neural;
 mod pcm;
 mod positions;
 mod ppc_filter;
+mod rvz;
 mod scan_net;
 mod scan_symbols;
 mod selector;
 mod temporal;
 mod unzip;
+mod zstd;
 mod weights;
 mod zlib_repack;
 

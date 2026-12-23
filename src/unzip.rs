@@ -1,7 +1,8 @@
-//! Open `.zip` and `.gcz` inputs so that the games inside are modelled, not their DEFLATE bytes.
+//! Open `.zip`, `.gcz` and `.rvz` inputs so that the games inside are modelled, not their DEFLATE bytes.
 //!
 //! The archive stores the members under their own names. The wrapper itself is not kept: ROM sets
-//! use TorrentZip, whose bytes are a function of the member names and contents alone. A `.gcz` gives back its disc image.
+//! use TorrentZip, whose bytes are a function of the member names and contents alone. A `.gcz`
+//! or `.rvz` gives back its disc image.
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -264,13 +265,14 @@ fn u32_at(x: &[u8], at: usize) -> u64 {
 /// `None` when this is not a zip that can be opened completely: the caller then keeps it as is.
 pub(crate) fn members(path: &Path, tmp: &Path) -> Result<Option<Vec<(String, File)>>> {
     let is = |ext: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
-    if !is("zip") && !is("gcz") {
+    if !is("zip") && !is("gcz") && !is("rvz") {
         return Ok(None);
     }
     let mut f = File::open(path)?;
-    let opened = if is("gcz") {
+    let opened = if !is("zip") {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        open_gcz(&mut f, tmp).map(|x| vec![(format!("{name}.iso"), x)])
+        let disc = if is("gcz") { open_gcz(&mut f, tmp) } else { crate::rvz::open(&mut f, tmp) };
+        disc.map(|x| vec![(format!("{name}.iso"), x)])
     } else {
         open(&mut f, tmp)
     };
