@@ -52,7 +52,7 @@ Pour exiger l’empreinte du premier PC sur le deuxième, remplacez les 64 carac
 
 | Mode | Fonction |
 |---|---|
-| ncm | Mode par défaut, 100 % neuronal (GC13, lecteur 0.24 ou plus récent). Accepte aussi un jeu dans un .zip ou un disque GameCube .gcz ou .rvz : l’archive garde le jeu, pas son enveloppe. |
+| ncm | Mode par défaut, 100 % neuronal (GC14, lecteur 0.25 ou plus récent). Accepte aussi un jeu dans un .zip ou un disque GameCube .gcz ou .rvz : l’archive garde le jeu, pas son enveloppe. |
 | folder | Tout un dossier : `gcnc folder <jeux> <archives> [threads]`. Regroupe les jeux proches, reprend après une interruption, ne modifie pas la source. |
 | auto | Sélection par bloc entre réseau logistique à entrées éparses, prédiction d’octets, modèle contextuel dense et stockage brut. Fenêtre de 8 Mio si le fichier dépasse 1 536 Mio ou si le programme est 32 bits. |
 | compact | Même décodeur, fenêtres de 8 Mio. Choix conseillé sur PC à faible mémoire et utilisé pour la création sur Android. La segmentation peut limiter la reconnaissance des vidéos. |

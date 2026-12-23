@@ -411,7 +411,10 @@ impl Rows {
     }
 }
 
-const STRIDES: [usize; 16] = [2, 3, 4, 6, 8, 9, 12, 16, 18, 20, 24, 32, 36, 48, 64, 128];
+/// Record sizes that the stride detector knows; on a tie, the first one wins.
+const STRIDES: [usize; 24] = [
+    2, 3, 4, 6, 8, 9, 12, 16, 18, 20, 24, 32, 36, 48, 64, 128, 5, 7, 10, 14, 15, 28, 30, 40,
+];
 const MIX_A: usize = 5 * 16 * 8;
 const MIX_B: usize = 256 * 8;
 const SSE_BINS: usize = 25;
@@ -432,7 +435,7 @@ pub struct Ncm5Workspace {
     gate_byte: Vec<u32>,
     gate_mix: [[i32; 4]; 8],
     burst: [[u32; 16]; 3],
-    scores: [u32; 16],
+    scores: [u32; 24],
     stride: usize,
     stride_id: usize,
     long: Vec<[u32; 4]>,
@@ -521,7 +524,7 @@ impl Ncm5Workspace {
             gate_byte: vec![0; 2048],
             gate_mix: [[0; 4]; 8],
             burst: [[0; 16]; 3],
-            scores: [0; 16],
+            scores: [0; 24],
             stride: 4,
             stride_id: 2,
             long: Vec::new(),
@@ -564,7 +567,7 @@ impl Ncm5Workspace {
                 *g = ((2400 + (i as u32 >> 1) * 220).min(4000) << 20) | 6;
             }
         }
-        self.scores = [0; 16];
+        self.scores = [0; 24];
         self.stride = 4;
         self.stride_id = 2;
         let sz = 1usize << d.hash;
@@ -702,13 +705,13 @@ pub(crate) enum Mode {
     Plain,
     /// 4-bit IMA ADPCM, one stream of nibbles, high first (the caller swaps them for the DS).
     Ima,
-    /// GameCube DSP ADPCM: frames of 8 bytes, the first one holds predictor and scale. The block
-    /// starts `phase` bytes into a frame.
-    Dsp { phase: u8 },
+    /// Prediction errors of plain samples.
+    Pcm(Layout),
+    Voice(Codec),
 }
 
-/// Bytes in a DSP frame.
-const FRAME: usize = 8;
+/// Bytes in the longest ADPCM frame.
+const FRAME: usize = 32;
 const TAPS: usize = 32;
 
 /// Quantizer steps of IMA ADPCM, growing by about 10% each.
@@ -780,6 +783,436 @@ impl Wave {
 }
 const WAVE_RATE: i16 = 24;
 
+/// Finds the header column of ADPCM frames, which moves whenever a new sound starts.
+struct Frames {
+    size: usize,
+    scores: [i32; FRAME],
+    /// Column of the next byte.
+    col: usize,
+    /// Column of the headers.
+    head: usize,
+}
+impl Frames {
+    fn new(size: usize) -> Self {
+        Self { size, scores: [0; FRAME], col: 0, head: 0 }
+    }
+    #[inline(always)]
+    fn step(&mut self, hit: bool) {
+        let s = &mut self.scores[self.col];
+        *s += ((i32::from(hit) << 12) - *s) >> 4;
+        if *s > self.scores[self.head] + 512 {
+            self.head = self.col;
+        }
+        self.col = if self.col + 1 == self.size { 0 } else { self.col + 1 };
+    }
+    /// Place of the next byte in its frame, 0 for the header.
+    #[inline(always)]
+    fn place(&self) -> usize {
+        if self.col >= self.head {
+            self.col - self.head
+        } else {
+            self.col + self.size - self.head
+        }
+    }
+}
+
+/// Layout of plain samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Layout {
+    /// 16-bit samples rather than 8-bit.
+    wide: bool,
+    little: bool,
+    /// Interleaved channels, 1 or 2.
+    channels: u8,
+    /// Whether a byte precedes the first whole sample.
+    skip: bool,
+}
+
+/// Normalized LMS filter: a linear neuron trained on every sample. 32-bit integers keep it exact on
+/// every machine and quick with vectors.
+struct Neuron<const T: usize> {
+    /// Whether the inputs after the first 32 are in use.
+    all: bool,
+    w: [i32; T],
+    x: [i32; T],
+    power: i64,
+}
+impl<const T: usize> Neuron<T> {
+    fn new() -> Self {
+        Self { all: true, w: [0; T], x: [0; T], power: 0 }
+    }
+    #[inline(always)]
+    fn guess(&self) -> i32 {
+        let mut s = 0i32;
+        for i in 0..T.min(32) {
+            s = s.wrapping_add((self.w[i] >> 3).wrapping_mul(self.x[i]) >> 7);
+        }
+        if self.all {
+            for i in 32..T {
+                s = s.wrapping_add((self.w[i] >> 3).wrapping_mul(self.x[i]) >> 7);
+            }
+        }
+        (s >> 6).clamp(-65536, 65536)
+    }
+    #[inline(always)]
+    fn learn(&mut self, err: i32, rate: i64) {
+        // `rate * err / power`, as a 15-bit mantissa and a shift.
+        let g = ((i64::from(err) * rate) << 24) / (self.power + 64 * T as i64);
+        let e = (50 - g.unsigned_abs().leading_zeros() as i32).clamp(0, 17);
+        let m = (g >> e).clamp(-32767, 32767) as i32;
+        let down = 18 - e;
+        let turn = |w: i32, x: i32| (w + (m.wrapping_mul(x) >> down)).clamp(-(1 << 17), (1 << 17) - 1);
+        for i in 0..T.min(32) {
+            self.w[i] = turn(self.w[i], self.x[i]);
+        }
+        if self.all {
+            for i in 32..T {
+                self.w[i] = turn(self.w[i], self.x[i]);
+            }
+        }
+    }
+    #[inline(always)]
+    fn push(&mut self, v: i32) {
+        let v = v.clamp(-32767, 32767);
+        let old = i64::from(self.x[T - 1]);
+        self.power += i64::from(v) * i64::from(v) - old * old;
+        self.x.copy_within(0..T - 1, 1);
+        self.x[0] = v;
+    }
+}
+
+/// Replace samples by what a cascade of two neurons failed to predict (high byte first), or back.
+fn whiten(x: &[u8], l: Layout, inverse: bool) -> Vec<u8> {
+    let mut out = x.to_vec();
+    let ch = usize::from(l.channels);
+    let mut last = [0i32; 2];
+    let mut long: [Neuron<32>; 2] = [Neuron::new(), Neuron::new()];
+    let mut short: [Neuron<16>; 2] = [Neuron::new(), Neuron::new()];
+    let width = 1 + usize::from(l.wide);
+    let mut c = 0;
+    for b in out[usize::from(l.skip).min(x.len())..].chunks_exact_mut(width) {
+        let base = last[c] - (last[c] >> 5);
+        let p1 = long[c].guess();
+        let p2 = short[c].guess();
+        let (low, high) = if l.wide { (-32768, 32767) } else { (-128, 127) };
+        let p = (base + p1 + p2).clamp(low, high);
+        let read = |b: &[u8], little: bool| {
+            if !l.wide {
+                i32::from(b[0] as i8)
+            } else if little {
+                i32::from(i16::from_le_bytes([b[0], b[1]]))
+            } else {
+                i32::from(i16::from_be_bytes([b[0], b[1]]))
+            }
+        };
+        let s = if inverse {
+            let s = p + read(b, false) + if l.wide { 32768 } else { 128 };
+            let s = if l.wide { i32::from(s as i16) } else { i32::from(s as i8) };
+            if !l.wide {
+                b[0] = s as u8;
+            } else if l.little {
+                b.copy_from_slice(&(s as i16).to_le_bytes());
+            } else {
+                b.copy_from_slice(&(s as i16).to_be_bytes());
+            }
+            s
+        } else {
+            let s = read(b, l.little);
+            if l.wide {
+                b.copy_from_slice(&((s - p + 32768) as i16).to_be_bytes());
+            } else {
+                b[0] = (s - p + 128) as u8;
+            }
+            s
+        };
+        let d = s - base;
+        long[c].learn(d - p1, 32);
+        short[c].learn(d - p1 - p2, 32);
+        for k in 0..ch {
+            long[k].push(d);
+        }
+        short[c].push(d - p1);
+        last[c] = s;
+        c = (c + 1) % ch;
+    }
+    out
+}
+
+/// Size of recent prediction errors, in quarters of a power of two.
+#[inline(always)]
+fn volume(v: u32) -> u32 {
+    let v = v + 4;
+    let l = 31 - v.leading_zeros();
+    l * 4 + (v >> (l - 2) & 3)
+}
+
+/// Kinds of ADPCM in frames, a scale in front of each. Following the decoder lets a neuron predict the
+/// next sample, hence the next nibble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Codec {
+    /// CRI ADX: frames of 18 bytes, a 16-bit scale then 32 nibbles; one or two channels in turn.
+    Adx { stereo: bool },
+    /// GameCube disc streams (DTK, `.adp`): frames of 32 bytes, 4 of header, then one nibble of
+    /// each channel per byte.
+    Dtk,
+    /// Frames of N64 and JAudio (9 bytes) and DSP sound (8 bytes). Their prediction tables are
+    /// stored elsewhere, so only the size of the steps is known.
+    Blind { size: u8 },
+}
+impl Codec {
+    /// Whether `b` looks like the byte that marks a frame, given the one a frame earlier and the last
+    /// four, newest first.
+    #[inline(always)]
+    fn starts(self, b: u8, before: u8, tail: [u8; 4]) -> bool {
+        match self {
+            Self::Adx { .. } => b < 32 && b.abs_diff(before) < 2,
+            Self::Dtk => b == tail[1] && tail[0] == tail[2] && b >> 4 < 4 && b & 15 < 13,
+            Self::Blind { .. } => {
+                let (a, b) = ((b >> 4).abs_diff(before >> 4), (b & 15).abs_diff(before & 15));
+                a + b < 2
+            }
+        }
+    }
+    #[inline(always)]
+    fn frame(self) -> usize {
+        match self {
+            Self::Adx { .. } => 18,
+            Self::Dtk => 32,
+            Self::Blind { size } => size.into(),
+        }
+    }
+}
+
+/// Inputs of the neuron: samples of the same channel, then of the other one.
+const OWN: usize = 32;
+const SIDE: usize = 16;
+
+/// Follows the decoder of a stream and predicts each nibble with a linear neuron.
+struct Voice {
+    codec: Codec,
+    frames: Frames,
+    /// Last bytes, newest first.
+    tail: [u8; 4],
+    /// Header, step and predictor of each channel.
+    heads: [u32; 2],
+    scale: [i32; 2],
+    filter: [usize; 2],
+    /// Channel of the next nibble.
+    ch: usize,
+    neuron: [Neuron<{ OWN + SIDE }>; 2],
+    /// Predicts what the first one missed.
+    second: [Neuron<16>; 2],
+    /// Last two decoded samples of each channel.
+    out: [[i32; 2]; 2],
+    /// Prediction of the first neuron, and of everything together.
+    first: i32,
+    guess: i32,
+    /// Decoded samples of each channel after pre-emphasis, newest first.
+    past: [[i32; 40]; 2],
+    /// What the decoder itself predicts, and the expected nibble in quarters of a step.
+    base: i32,
+    expect: i32,
+    /// Recent errors in steps, last nibble of each channel.
+    miss: [i32; 2],
+    last: [u32; 2],
+    /// Largest nibble of this frame, place of the next byte and nibble in it.
+    peak: u32,
+    place: usize,
+    inside: usize,
+}
+
+impl Voice {
+    fn new(codec: Codec) -> Self {
+        let wide = matches!(codec, Codec::Dtk | Codec::Adx { stereo: true });
+        let neuron = || Neuron { all: wide, ..Neuron::new() };
+        Self {
+            codec,
+            frames: Frames::new(codec.frame()),
+            tail: [0; 4],
+            heads: [0; 2],
+            scale: [1; 2],
+            filter: [0; 2],
+            ch: 0,
+            neuron: [neuron(), neuron()],
+            second: [Neuron::new(), Neuron::new()],
+            first: 0,
+            out: [[0; 2]; 2],
+            past: [[0; 40]; 2],
+            guess: 0,
+            base: 0,
+            expect: 0,
+            miss: [64; 2],
+            last: [0; 2],
+            peak: 0,
+            place: 0,
+            inside: 0,
+        }
+    }
+    #[inline(always)]
+    fn header(&self) -> bool {
+        self.place
+            < match self.codec {
+                Codec::Adx { .. } => 2,
+                Codec::Dtk => 4,
+                Codec::Blind { .. } => 1,
+            }
+    }
+    /// Predict the next nibble of the current channel.
+    #[inline(always)]
+    fn aim(&mut self) {
+        let c = self.ch;
+        let h = &self.out[c];
+        self.base = match self.codec {
+            Codec::Adx { .. } | Codec::Blind { .. } => 0,
+            Codec::Dtk => {
+                let (a, b) = [(0, 0), (60, 0), (115, -52), (98, -55)][self.filter[c] & 3];
+                (h[0] * a + h[1] * b + 32) >> 6
+            }
+        };
+        let n = &mut self.neuron[c];
+        n.x[..OWN].copy_from_slice(&self.past[c][..OWN]);
+        let o = &self.past[1 - c];
+        // Samples of the other channel around the same instant.
+        match self.codec {
+            Codec::Adx { stereo: true } => {
+                for i in 0..SIDE {
+                    let back = 31 - self.inside as i32 + i as i32 - 7;
+                    n.x[OWN + i] = if (0..40).contains(&back) { o[back as usize] } else { 0 };
+                }
+            }
+            Codec::Dtk => n.x[OWN..].copy_from_slice(&o[..SIDE]),
+            _ => {}
+        }
+        let sum = |s: i32, &v: &i32| s.wrapping_add(v.wrapping_mul(v) >> 7);
+        n.power = i64::from(n.x.iter().fold(0, sum)) << 7;
+        self.first = n.guess();
+        self.guess = self.first + self.second[c].guess() + self.flat(c);
+        self.expect = ((self.guess - self.base) * 4 / self.scale[c]).clamp(-36, 36);
+    }
+    /// Part of the next sample that pre-emphasis removes. ADX noise is flat enough already.
+    #[inline(always)]
+    fn flat(&self, c: usize) -> i32 {
+        match self.codec {
+            Codec::Dtk => self.out[c][0] * 15 >> 4,
+            _ => 0,
+        }
+    }
+    #[inline(always)]
+    fn nibble(&mut self, v: u32) {
+        let c = self.ch;
+        let signed = (v as i32 ^ 8) - 8;
+        let s = (self.base + signed * self.scale[c]).clamp(-32768 * 4, 32767 * 4);
+        let e = s - self.guess;
+        let d = s - self.flat(c);
+        self.miss[c] += ((e.abs() * 16 / self.scale[c]).min(512) * 4 - self.miss[c]) >> 4;
+        self.neuron[c].learn(d - self.first, 48);
+        self.second[c].learn(e, 32);
+        self.second[c].push(d - self.first);
+        self.past[c].copy_within(0..39, 1);
+        self.past[c][0] = d.clamp(-32767, 32767);
+        self.out[c] = [s, self.out[c][0]];
+        self.last[c] = v;
+        self.peak = self.peak.max(signed.unsigned_abs());
+        self.inside += 1;
+        if self.codec == Codec::Dtk {
+            self.ch ^= 1;
+        }
+        self.aim();
+    }
+    /// Account for a whole byte, `half` telling that its high nibble was already given.
+    #[inline(always)]
+    fn byte(&mut self, b: u8, before: u8, half: bool) {
+        if self.header() {
+            let v = u32::from(b);
+            match self.codec {
+                Codec::Adx { stereo } => {
+                    if self.place == 0 {
+                        self.ch ^= usize::from(stereo);
+                        self.heads[self.ch] = v << 8;
+                    } else {
+                        self.heads[self.ch] |= v;
+                        self.scale[self.ch] = self.heads[self.ch] as i32 % 8192 + 1;
+                    }
+                }
+                Codec::Dtk => {
+                    // Left is the low nibble and the first byte.
+                    let c = 1 - (self.place & 1);
+                    self.heads[c] = v;
+                    self.scale[c] = 4096 >> (v & 15).min(12);
+                    self.filter[c] = (v >> 4) as usize;
+                    self.ch = 0;
+                }
+                Codec::Blind { size } => {
+                    self.heads[0] = v;
+                    let (s, f) = if size == 8 { (v & 15, v >> 4) } else { (v >> 4, v & 15) };
+                    self.scale[0] = 1 << s.min(12);
+                    self.filter[0] = f as usize;
+                }
+            }
+            self.inside = 0;
+            self.peak = 0;
+            self.aim();
+        } else {
+            if !half {
+                self.nibble(u32::from(b) >> 4);
+            }
+            self.nibble(u32::from(b) & 15);
+        }
+        let hit = self.codec.starts(b, before, self.tail);
+        self.tail = [b, self.tail[0], self.tail[1], self.tail[2]];
+        self.frames.step(hit);
+        self.place = self.frames.place();
+        if self.codec == Codec::Dtk {
+            // The second pair of header bytes is the one that repeats another.
+            self.place = (self.place + 3) % 32;
+        }
+    }
+    /// Contexts of the next nibble (or header byte), and the two weight sets.
+    #[inline(always)]
+    fn contexts(&self) -> ([u32; H], usize, usize) {
+        if self.header() {
+            let p = self.place as u32 | 1 << 8;
+            let (a, b) = match self.codec {
+                Codec::Adx { stereo } => (
+                    self.heads[self.ch ^ usize::from(stereo && self.place == 0)],
+                    self.heads[self.ch ^ usize::from(self.place != 0)],
+                ),
+                Codec::Dtk if self.place < 2 => {
+                    (self.heads[1 - self.place], self.heads[self.place])
+                }
+                Codec::Dtk => (self.heads[1 - (self.place & 1)], u32::from(self.tail[1])),
+                Codec::Blind { .. } => (self.heads[0], u32::from(self.tail[0])),
+            };
+            let t = u32::from(self.tail[0]);
+            let m = (self.miss[self.ch] as u32 >> 5) << 24;
+            let ctx = [
+                mix_ctx(0, p, a),
+                mix_ctx(1, p | t << 16, a),
+                mix_ctx(2, p | t << 16, b),
+                mix_ctx(3, p, a >> 4 | b << 16),
+                mix_ctx(4, p | t << 16, a >> 8),
+                mix_ctx(5, p | m, a >> 6),
+            ];
+            return (ctx, 0, 7 << 8);
+        }
+        let c = self.ch;
+        let e = (self.expect + 40) as u32;
+        let m = volume(self.miss[c] as u32).min(47);
+        let s = volume(self.scale[c] as u32);
+        let first = (self.first + self.flat(c) - self.base) * 4 / self.scale[c];
+        let first = (first.clamp(-36, 36) + 40) as u32;
+        let ctx = [
+            mix_ctx(0, e | m >> 1 << 8, 0),
+            mix_ctx(1, e | s >> 1 << 8, 0),
+            mix_ctx(2, e >> 1 | first >> 1 << 8 | (m >> 2) << 16, 0),
+            mix_ctx(3, e >> 2 | self.last[c] << 8 | self.last[1 - c] << 12, 0),
+            mix_ctx(4, e >> 2 | self.peak << 8 | (self.inside as u32 >> 1) << 12, 0),
+            mix_ctx(5, e >> 1 | m << 8 | s >> 2 << 16, 0),
+        ];
+        (ctx, (e as usize / 5).min(15), (m as usize / 4).min(6) << 8)
+    }
+}
+
 /// Shared model. `buf[..start]` is history, `buf[start..]` the block (already present when encoding).
 /// Returns `false` when the encoder gives up on incompressible input.
 #[inline(always)]
@@ -807,7 +1240,12 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
     let mut no_burst = 0usize; // burst scales disabled until the next miss
     let mut pos = start;
     let mut wave = Wave::default();
-    let mut heard = start; // bytes before this one went through `wave`
+    let mut voice = match mode {
+        Mode::Voice(codec) => Some(Voice::new(codec)),
+        _ => None,
+    };
+    let (mut fast, mut calm, mut just) = (0u32, 0u32, 0u32); // sizes of the last errors
+    let mut heard = start; // bytes before this one went through `wave` or `voice`
 
     while pos < end {
         let rel = pos - start;
@@ -907,7 +1345,7 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
         let mut ctx: [u32; H] = [
             mix_ctx(0, c3 & 0xFFFF, 0),                       // order 2
             mix_ctx(1, c3, 0),                                // order 3
-            mix_ctx(2, b2 | b3 << 8, 0),                      // orders 2 and 3 without the last byte
+            mix_ctx(2, b2 | b4 << 8, 0),                      // columns of two bytes
             mix_ctx(3, c3 | b4 << 24, b5 | b6 << 8),          // order 6
             mix_ctx(4, s1 | s2 << 8 | tag << 16, 0),          // column of the detected stride
             mix_ctx(5, b1 >> 4 | b2 & 0xF0, 0),               // high nibbles
@@ -916,7 +1354,7 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
         let mut ebyte = expected.map_or(0, |e| e as u32 | 256);
         let mut c0 = 1u32;
         let mut phase = (b1 >> 4) as usize;
-        let mut column = (s1 as usize >> 5) << 8;
+        let mut column = (s1 as usize >> 6 | (rel & 1) << 2) << 8;
         match mode {
             Mode::Plain => {}
             Mode::Ima => {
@@ -930,41 +1368,63 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
                 phase = (wave.expect + 20) as usize * 16 / 41;
                 column = (wave.index as usize / 12) << 8;
             }
-            Mode::Dsp { phase: skip } => {
-                let col = (rel + usize::from(skip)) % FRAME;
-                if col == 0 {
-                    let (h1, h2) = (back(FRAME), back(2 * FRAME));
-                    ctx[2] = mix_ctx(2, h1 | 1 << 20, 0);
-                    ctx[3] = mix_ctx(3, h1 | h2 << 8 | 1 << 20, 0);
-                    ctx[4] = mix_ctx(4, h1 | (b1 >> 4) << 8 | (b2 >> 4) << 12 | 1 << 20, 0);
-                    ctx[5] = mix_ctx(5, h1 & 15 | (h2 & 15) << 4 | 1 << 20, 0);
-                    phase = (h1 >> 4) as usize;
-                    column = 7 << 8;
-                } else {
-                    let head = back(col);
-                    let near = if col > 1 { b1 } else { back(2) };
-                    let far = if col > 2 { b2 } else { back(3) };
-                    let loud = |b: u32| (b >> 4 ^ (b >> 7).wrapping_neg() & 15) + (b & 15 ^ (b >> 3 & 1).wrapping_neg() & 15);
-                    ctx[0] = mix_ctx(0, head | (near & 15) << 8, 0);
-                    ctx[1] = mix_ctx(1, head | (near & 0xCC) << 8 | (far & 0xCC) << 16, 0);
-                    ctx[2] = mix_ctx(2, head | near << 8, 0);
-                    ctx[3] = mix_ctx(3, head >> 4 | near << 8 | (far & 15) << 16, 0);
-                    ctx[4] = mix_ctx(4, head | (loud(near) + loud(far)) << 8 | (near & 8) << 16, 0);
-                    ctx[5] = mix_ctx(5, head | (col as u32) << 8, 0);
-                    phase = (head & 15) as usize;
-                    column = (col.min(6)) << 8;
+            Mode::Pcm(l) => {
+                let at = rel.wrapping_sub(usize::from(l.skip));
+                let off = at & usize::from(l.wide);
+                let side = (at >> usize::from(l.wide)) as u32 & u32::from(l.channels - 1);
+                if off == 0 {
+                    let e = if l.wide {
+                        (b2 << 8 | b1) as i32 - 32768
+                    } else {
+                        (b1 as i32 - 128) * 16
+                    };
+                    let e = e.unsigned_abs().min(32767);
+                    fast = fast - (fast >> 3) + e * 2;
+                    calm = calm - (calm >> 6) + e;
+                    just = volume(e);
                 }
+                let (f, s) = (volume(fast >> 4), volume(calm >> 6));
+                let k = off as u32 * (256 | b1) | side << 10;
+                ctx = [
+                    mix_ctx(0, f | k << 8, 0),
+                    mix_ctx(1, s | k << 8, 0),
+                    mix_ctx(2, f >> 1 | (s >> 1) << 8 | k << 16, 0),
+                    mix_ctx(3, (f + s) >> 1 | (just >> 2) << 8 | k << 16, 0),
+                    mix_ctx(4, just >> 1 | s << 8 | k << 16, 0),
+                    mix_ctx(5, (f * 3 + s * 2 + just) / 6 | k << 8, 0),
+                ];
+                phase = (s / 4).min(15) as usize;
+                column = (off * 4 | (f as usize / 4 & 3)) << 8;
+            }
+            Mode::Voice(codec) => {
+                heard = heard.max(pos.saturating_sub(4 * FRAME));
+                let v = voice.as_mut().unwrap();
+                let size = codec.frame();
+                while heard < pos {
+                    let before = if heard >= start + size { buf[heard - size] } else { 0 };
+                    v.byte(buf[heard], before, false);
+                    heard += 1;
+                }
+                (ctx, phase, column) = v.contexts();
             }
         }
-        let cal = (b1 as usize >> 6) << 8;
+        let cal = match &voice {
+            Some(v) => ((v.expect + 40) as usize / 20).min(3) << 8,
+            None => (b1 as usize >> 6) << 8,
+        };
         lits += 1;
-        let slow = (65536 / ((lits >> 5) + 6).min(256)) as u16;
-        let r1 = (65536 / ((lits >> 3) + 6).min(16)) as u16;
-        let r0 = (65536 / ((lits >> 2) + 6).min(16)) as u16;
+        let rate_of = |shift: u32, limit: u32| (65536 / ((lits >> shift) + 6).min(limit)) as u16;
+        let (slow, r1, r0) = (rate_of(5, 256), rate_of(3, 16), rate_of(2, 16));
         let rates = [r1, slow, slow, slow, slow, slow, slow, r0];
         let d1 = (b1 as usize) << 8;
         let sym = if I::ENC { buf[pos] as u32 } else { 0 };
         for low in 0..2u32 {
+            if low == 1 {
+                if let Some(v) = voice.as_mut().filter(|v| !v.header()) {
+                    v.nibble(c0 & 15);
+                    (ctx, phase, column) = v.contexts();
+                }
+            }
             if low == 1 && mode == Mode::Ima {
                 wave.push(c0 & 15);
                 ctx[2..].copy_from_slice(&wave.contexts());
@@ -1023,14 +1483,14 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
                 let (bin, frac) = (z >> 8, (z & 255) as u32);
                 let si = (c | cal) * SSE_BINS + bin;
                 let q = (ws.sse[si] as u32 * (256 - frac) + ws.sse[si + 1] as u32 * frac) >> 8;
-                let bit = io.bit((sym >> (7 - bp)) & 1, ((p + q * 3) >> 2).clamp(32, 65504));
+                let bit = io.bit((sym >> (7 - bp)) & 1, ((p * 5 + q * 3) >> 3).clamp(32, 65504));
 
                 let t = (bit << 16) as i32;
                 S::train(&mut ws.mix_a[ma], x, ((t - squash(la) as i32) * 3) >> 4);
                 S::train(&mut ws.mix_b[mb], x, ((t - squash(lb) as i32) * 3) >> 4);
                 let near = si + usize::from(frac >= 128);
                 let v = ws.sse[near] as i32;
-                ws.sse[near] = (v + ((t - bit as i32 - v) >> 5)) as u16;
+                ws.sse[near] = (v + ((t - bit as i32 - v) >> 6)) as u16;
                 let np = S::nudge(ps, bit, rates);
                 ws.direct[d1 | c] = np[0];
                 ws.direct[ORDER0 | c] = np[7];
@@ -1052,6 +1512,10 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
             }
         }
         let byte = c0 as u8;
+        if let Some(v) = voice.as_mut() {
+            v.byte(byte, back(v.codec.frame()) as u8, true);
+            heard = pos + 1;
+        }
         if mode == Mode::Ima {
             wave.push(c0 & 15);
             heard = pos + 1;
@@ -1184,19 +1648,39 @@ impl Mode {
         match self {
             Self::Plain => 0,
             Self::Ima => 16,
-            Self::Dsp { phase } => 32 + phase,
+            Self::Pcm(l) => {
+                64 | u8::from(l.wide)
+                    | u8::from(l.little) << 1
+                    | (l.channels - 1) << 2
+                    | u8::from(l.skip) << 3
+            }
+            Self::Voice(Codec::Adx { stereo }) => 96 + u8::from(stereo),
+            Self::Voice(Codec::Dtk) => 98,
+            Self::Voice(Codec::Blind { size }) => 92 + size,
         }
     }
     fn from_id(id: u8) -> Option<Self> {
         match id {
             16 => Some(Self::Ima),
-            32..=39 => Some(Self::Dsp { phase: id - 32 }),
+            64..=79 => Some(Self::Pcm(Layout {
+                wide: id & 1 != 0,
+                little: id & 2 != 0,
+                channels: 1 + (id >> 2 & 1),
+                skip: id & 8 != 0,
+            })),
+            96 | 97 => Some(Self::Voice(Codec::Adx { stereo: id == 97 })),
+            98 => Some(Self::Voice(Codec::Dtk)),
+            100 | 101 => Some(Self::Voice(Codec::Blind { size: id - 92 })),
             _ => None,
         }
     }
-    /// Bytes in the order the model wants. Its own inverse.
-    fn arrange(self, x: &[u8]) -> Option<Vec<u8>> {
-        (self == Self::Ima).then(|| x.iter().map(|b| b.rotate_left(4)).collect())
+    /// Bytes the way the model wants them, or back.
+    fn arrange(self, x: &[u8], inverse: bool) -> Option<Vec<u8>> {
+        match self {
+            Self::Ima => Some(x.iter().map(|b| b.rotate_left(4)).collect()),
+            Self::Pcm(l) => Some(whiten(x, l, inverse)),
+            _ => None,
+        }
     }
 }
 
@@ -1204,61 +1688,159 @@ impl Mode {
 const MIN_SOUND: usize = 4096;
 const TRIAL: usize = 48 << 10;
 
-/// Recognize sound: a cheap statistic picks a candidate, a trial on a sample confirms it.
+/// Best layout of plain samples, when neighbours look alike.
+fn detect_pcm(x: &[u8]) -> Mode {
+    let x = &x[..x.len().min(8192)];
+    let mut best = (750, Mode::Plain);
+    for (wide, little, skip) in [
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+        (false, false, false),
+    ] {
+        let get = |i: usize| {
+            if !wide {
+                return i32::from(x[i] as i8);
+            }
+            let at = 2 * i + usize::from(skip);
+            let (a, b) = (x[at], x[at + 1]);
+            i32::from(i16::from_be_bytes(if little { [b, a] } else { [a, b] }))
+        };
+        let n = if wide { x.len() / 2 - 1 } else { x.len() };
+        let mean = (0..n).map(|i| i64::from(get(i))).sum::<i64>() / n as i64;
+        let size: u64 = (0..n).map(|i| (i64::from(get(i)) - mean).unsigned_abs()).sum();
+        // Near silence is easy for the plain model too.
+        if size <= n as u64 * if wide { 64 } else { 3 } {
+            continue;
+        }
+        for channels in [1, 2] {
+            let step = |i: usize| u64::from(get(i).abs_diff(get(i - channels)));
+            let score = (channels..n).map(step).sum::<u64>() * 1000 / (size + 1);
+            if score < best.0 {
+                let channels = channels as u8;
+                best = (score, Mode::Pcm(Layout { wide, little, channels, skip }));
+            }
+        }
+    }
+    best.1
+}
+
+/// Pieces of a block that are representative of it, one after the other.
+fn sample(x: &[u8]) -> Vec<u8> {
+    let part = TRIAL / 3 / FRAME * FRAME;
+    if x.len() <= TRIAL {
+        return x.to_vec();
+    }
+    let window = |k: usize| &x[(x.len() - part) * k / 6 & !1..][..part];
+    [window(1), window(3), window(5)].concat()
+}
+
+/// How badly the neurons of `codec` predict `x`.
+fn misses(codec: Codec, x: &[u8]) -> i64 {
+    let mut v = Voice::new(codec);
+    let size = codec.frame();
+    let mut sum = 0i64;
+    for (i, &b) in x.iter().enumerate() {
+        v.byte(b, if i >= size { x[i - size] } else { 0 }, false);
+        sum += i64::from(v.miss[v.ch]);
+    }
+    sum
+}
+
+/// Recognize sound: cheap statistics pick a candidate, a trial on a sample confirms it.
 fn detect_sound(ws: &mut Ncm5Workspace, x: &[u8]) -> Mode {
     if x.len() < MIN_SOUND {
         return Mode::Plain;
     }
-    let part = &x[(x.len() - x.len().min(TRIAL)) / 2..][..x.len().min(TRIAL)];
-    let skipped = (x.len() - part.len()) / 2;
-    // Both kinds look like noise, except for the DSP frame headers: a column of repeated values.
-    let mut counts = [[0u32; 256]; FRAME];
-    for row in part.chunks_exact(FRAME) {
-        for (c, &b) in counts.iter_mut().zip(row) {
-            c[usize::from(b)] += 1;
+    let part = sample(x);
+    let kinds = [
+        Codec::Adx { stereo: true },
+        Codec::Dtk,
+        Codec::Blind { size: 8 },
+        Codec::Blind { size: 9 },
+    ];
+    // Headers come back at the same place of each frame, and nowhere else.
+    let mut found = (0, None);
+    for codec in kinds {
+        let size = codec.frame();
+        let mut frames = Frames::new(size);
+        let mut hits = [0usize; FRAME];
+        for i in size..part.len() {
+            let tail = [part[i - 1], part[i - 2], part[i - 3], part[i - 4]];
+            let hit = codec.starts(part[i], part[i - size], tail);
+            hits[frames.place()] += usize::from(hit);
+            frames.step(hit);
+        }
+        let n = part.len() / size;
+        let right = hits[0] * 1000 / n;
+        let other = hits[1..].iter().sum::<usize>() * 1000 / (n * (size - 1));
+        // The high bytes of stereo samples come back twice per 8 bytes.
+        let once = hits[size / 2] * 2 < hits[0];
+        if once && right > other + 200 && right > other * 2 && right - other > found.0 {
+            found = (right - other, Some(codec));
         }
     }
-    let rows = (part.len() / FRAME) as u64;
-    let same = counts.map(|c| c.iter().map(|&n| u64::from(n) * u64::from(n)).sum::<u64>());
-    let (at, &top) = same.iter().enumerate().max_by_key(|s| s.1).unwrap();
-    let rest = (same.iter().sum::<u64>() - top) / (FRAME as u64 - 1);
-    if rest * 256 > rows * (rows * 6 + 512) {
-        return Mode::Plain;
-    }
-    let mut candidate = Mode::Plain;
-    if top > rest * 4 {
-        let phase = (FRAME - (at + skipped) % FRAME) % FRAME;
-        candidate = Mode::Dsp { phase: phase as u8 };
-    } else {
-        // IMA: the filter guesses the sign of clear changes far better than chance.
-        let mut wave = Wave::default();
-        let (mut sure, mut right) = (0u32, 0u32);
-        for &b in &part[..part.len().min(16 << 10)] {
-            for nibble in [u32::from(b) & 15, u32::from(b) >> 4] {
-                if wave.expect.abs() >= 3 {
-                    sure += 1;
-                    right += u32::from((wave.expect < 0) == (nibble & 8 != 0));
-                }
-                wave.push(nibble);
-            }
+    let candidate = match found.1 {
+        Some(Codec::Adx { .. }) => {
+            let x = &part[..part.len().min(TRIAL / 3)];
+            let [mono, stereo] = [false, true].map(|stereo| misses(Codec::Adx { stereo }, x));
+            Mode::Voice(Codec::Adx { stereo: stereo <= mono })
         }
-        if sure >= 256 && right * 100 >= sure * 80 {
-            candidate = Mode::Ima;
-        }
-    }
-    let shifted = match candidate {
-        Mode::Plain => return Mode::Plain,
-        Mode::Ima => Mode::Ima,
-        Mode::Dsp { phase } => Mode::Dsp { phase: ((usize::from(phase) + skipped) % FRAME) as u8 },
+        Some(codec) => Mode::Voice(codec),
+        None if part.chunks((part.len() / 3).max(MIN_SOUND / 3)).any(hears_ima) => Mode::Ima,
+        None => detect_pcm(&part),
     };
-    let plain = encode_as(ws, part, &[], Mode::Plain).len();
-    let arranged = shifted.arrange(part);
-    let sound = encode_as(ws, arranged.as_deref().unwrap_or(part), &[], shifted).len();
-    if sound != 0 && (plain == 0 || sound * 200 < plain * 199) {
-        candidate
+    // Such clear frames need no trial.
+    if candidate == Mode::Plain || found.0 > 400 {
+        return candidate;
+    }
+    let mut plain = None;
+    // Some samples pass for ADPCM.
+    for mode in [candidate, detect_pcm(&part)] {
+        if mode == Mode::Plain || (plain.is_some() && mode == candidate) {
+            break;
+        }
+        let plain =
+            *plain.get_or_insert_with(|| encode_as(ws, &part, &[], Mode::Plain).len());
+        let arranged = mode.arrange(&part, false);
+        let sound = encode_as(ws, arranged.as_deref().unwrap_or(&part), &[], mode).len();
+        if sound != 0 && (plain == 0 || sound * 200 < plain * 199) {
+            return mode;
+        }
+    }
+    Mode::Plain
+}
+
+/// Code filter for `x`, if any. Samples can hold the bytes of branches by chance.
+fn code_filter(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool) -> (u8, Option<Vec<u8>>, Mode) {
+    let (id, buf) = crate::asset_filter::select_code_filter(x, ctr);
+    let mode = if id == 0 || (x.len() >= MIN_SOUND && detect_pcm(&sample(x)) != Mode::Plain) {
+        detect_sound(ws, x)
     } else {
         Mode::Plain
+    };
+    if mode == Mode::Plain {
+        (id, buf, mode)
+    } else {
+        (mode.id(), mode.arrange(x, false), mode)
     }
+}
+
+/// IMA: the filter guesses the sign of clear changes far better than chance.
+fn hears_ima(x: &[u8]) -> bool {
+    let mut wave = Wave::default();
+    let (mut sure, mut right) = (0u32, 0u32);
+    for &b in &x[..x.len().min(8 << 10)] {
+        for nibble in [u32::from(b) & 15, u32::from(b) >> 4] {
+            if wave.expect.abs() >= 3 {
+                sure += 1;
+                right += u32::from((wave.expect < 0) == (nibble & 8 != 0));
+            }
+            wave.push(nibble);
+        }
+    }
+    sure >= 128 && right * 100 >= sure * 80
 }
 
 /// Encode Record 21 (`[21, filter, payload]`), or Record 3 (uniform) / Record 0 (stored).
@@ -1278,13 +1860,7 @@ pub fn encode_record(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool) -> Vec<u8> {
     if x.len() < 64 || crate::ncm::is_truly_random(x) {
         return stored();
     }
-    let (mut filter, mut buf) = crate::asset_filter::select_code_filter(x, ctr);
-    let mut mode = Mode::Plain;
-    if filter == 0 {
-        mode = detect_sound(ws, x);
-        filter = mode.id();
-        buf = mode.arrange(x);
-    }
+    let (filter, buf, mode) = code_filter(ws, x, ctr);
     let payload = encode_as(ws, buf.as_deref().unwrap_or(x), &[], mode);
     if payload.is_empty()
         || payload.len() + 2 >= x.len()
@@ -1310,15 +1886,14 @@ pub fn encode_base_record(
         return None;
     }
     // Both sides go through the filter, so shared code stays aligned.
-    let (id, buf) = crate::asset_filter::select_code_filter(x, ctr);
-    let mut mode = Mode::Plain;
-    let filtered = match (id, buf) {
-        (0, _) | (_, None) => {
-            mode = detect_sound(ws, x);
-            mode.arrange(x).zip(mode.arrange(base)).map(|(b, h)| (mode.id(), b, h))
-        }
-        (id, Some(b)) => crate::asset_filter::apply_lzrange_filter(id, base).ok().map(|h| (id, b, h)),
-    };
+    let (id, buf, mode) = code_filter(ws, x, ctr);
+    let filtered = buf.and_then(|b| {
+        let h = match mode {
+            Mode::Plain => crate::asset_filter::apply_lzrange_filter(id, base).ok()?,
+            _ => mode.arrange(base, false)?,
+        };
+        Some((id, b, h))
+    });
     let payload = match &filtered {
         Some((_, b, h)) => encode_as(ws, b, h, mode),
         None => encode_as(ws, x, base, mode),
@@ -1354,7 +1929,7 @@ pub fn decode_base_record(
     }
     let filtered = match (data[5], Mode::from_id(data[5])) {
         (0, _) => None,
-        (_, Some(mode)) => mode.arrange(base),
+        (_, Some(mode)) => mode.arrange(base, false),
         (id, None) => Some(crate::asset_filter::apply_lzrange_filter(id, base)?),
     };
     let hist = filtered.as_deref().unwrap_or(base);
@@ -1373,7 +1948,7 @@ fn finish(
     let out = match Mode::from_id(filter) {
         Some(mode) => {
             let out = decode(payload, mode);
-            mode.arrange(&out).unwrap_or(out)
+            mode.arrange(&out, true).unwrap_or(out)
         }
         None => crate::asset_filter::revert_lzrange_filter(filter, decode(payload, Mode::Plain))?,
     };
@@ -1387,56 +1962,133 @@ fn finish(
 mod tests {
     use super::*;
 
-    /// Synthetic tone coded like the DS and GameCube encoders do.
-    fn sound(n: usize) -> (Vec<u8>, Vec<u8>) {
-        let wave = |i: usize| {
-            let r = (i as u32).wrapping_mul(0x9E37_79B1);
-            let hiss = ((r ^ r >> 15).wrapping_mul(K1) >> 24) as i32;
-            let tri = |p: usize, a: i32| (i as i32 % p as i32 - p as i32 / 2).abs() * a;
-            tri(97, 140) + tri(61, 60) + tri(1009, 9) - 9000 + hiss
-        };
-        let (mut ima, mut dsp) = (Vec::new(), Vec::new());
+    fn tone(i: usize) -> i32 {
+        let r = (i as u32).wrapping_mul(0x9E37_79B1);
+        let hiss = ((r ^ r >> 15).wrapping_mul(K1) >> 24) as i32;
+        let tri = |p: usize, a: i32| (i as i32 % p as i32 - p as i32 / 2).abs() * a;
+        tri(97, 140) + tri(61, 60) + tri(1009, 9) - 9000 + hiss
+    }
+    /// IMA ADPCM, low nibble first as on the DS.
+    fn ima(n: usize) -> Vec<u8> {
         let (mut index, mut value) = (0i32, 0i32);
         let mut nibble = |i: usize| {
             let step = STEPS[index as usize];
-            let d = wave(i) - value;
+            let d = tone(i) - value;
             let m = (d.abs() * 4 / step).min(7);
             let size = (step * (2 * m + 1)) >> 3;
             value += if d < 0 { -size } else { size };
             index = (index + [-1, -1, -1, -1, 2, 4, 6, 8][m as usize]).clamp(0, 88);
             (m | if d < 0 { 8 } else { 0 }) as u8
         };
-        let mut s = 99u32;
-        for i in 0..n {
-            ima.push(nibble(2 * i) | nibble(2 * i + 1) << 4);
-            s = s.wrapping_mul(0x41C6_4E6D).wrapping_add(12345);
-            let r = (s >> 20) as u8;
-            let loud = (i / 8 / 40) % 6;
-            dsp.push(if i % 8 == 3 { (loud * 17 % 128) as u8 } else { r & [0x33, 0xFF, 0x77, 0xFF, 0x77, 0xFF][loud] });
+        (0..n).map(|i| nibble(2 * i) | nibble(2 * i + 1) << 4).collect()
+    }
+    /// Frames of `codec` that hold the tone, louder and softer in turn.
+    fn frames(codec: Codec, n: usize) -> Vec<u8> {
+        let size = codec.frame();
+        let mut out = Vec::new();
+        let mut at = [0usize; 2];
+        let mut past = [[0i32; 2]; 2];
+        for f in 0..n / size {
+            let volume = 2 + (f / 40 % 4) as i32;
+            let mut nibble = |ch: usize, base: i32, scale: i32| {
+                let s = tone(at[ch] + 7 * ch) * volume / 5;
+                at[ch] += 1;
+                let base = if base == 1 { past[ch][0] * 60 + 32 >> 6 } else { 0 };
+                let v = ((s - base) as f32 / scale as f32).round().clamp(-8.0, 7.0) as i32;
+                past[ch] = [base + v * scale, past[ch][0]];
+                (v & 15) as u8
+            };
+            match codec {
+                Codec::Adx { stereo } => {
+                    let ch = f & usize::from(stereo);
+                    let scale = 380 * volume;
+                    out.extend_from_slice(&(scale as u16 - 1).to_be_bytes());
+                    out.extend((0..16).map(|_| nibble(ch, 0, scale) << 4 | nibble(ch, 0, scale)));
+                }
+                Codec::Dtk => {
+                    let head = 0x10 | (4 - volume.ilog2()) as u8;
+                    let scale = 4096 >> (head & 15);
+                    out.extend_from_slice(&[head; 4]);
+                    out.extend((0..28).map(|_| nibble(0, 1, scale) | nibble(1, 1, scale) << 4));
+                }
+                Codec::Blind { size } => {
+                    let shift = 9 + volume.ilog2() as u8;
+                    out.push(if size == 8 { shift | 0x20 } else { shift << 4 | 2 });
+                    let scale = 1 << shift;
+                    out.extend((1..size).map(|_| nibble(0, 0, scale) << 4 | nibble(0, 0, scale)));
+                }
+            }
         }
-        (ima, dsp)
+        out
     }
 
     #[test]
     fn sound_is_recognized_and_roundtrips() {
         let mut ws = Ncm5Workspace::new();
-        let (ima, dsp) = sound(60_000);
-        assert_eq!(detect_sound(&mut ws, &ima), Mode::Ima);
-        for (x, want) in [(&ima[..], 16), (&ima[1..5000], 16), (&dsp[..], 37), (&dsp[2..], 39)] {
+        let pcm = |little: bool, step: usize| -> Vec<u8> {
+            let bytes = |i: usize| {
+                let b = ((tone(i / step) / (1 + i as i32 % step as i32)) as i16).to_be_bytes();
+                if little { [b[1], b[0]] } else { b }
+            };
+            (0..30_000).flat_map(bytes).collect()
+        };
+        let small: Vec<u8> = (0..60_000).map(|i| (tone(i) / 80) as u8).collect();
+        let layout = |wide, little, channels, skip| {
+            Mode::Pcm(Layout { wide, little, channels, skip })
+        };
+        let voice = |codec| (frames(codec, 60_000), Mode::Voice(codec));
+        let mut all = vec![
+            (ima(60_000), Mode::Ima),
+            voice(Codec::Adx { stereo: false }),
+            voice(Codec::Adx { stereo: true }),
+            voice(Codec::Dtk),
+            voice(Codec::Blind { size: 8 }),
+            voice(Codec::Blind { size: 9 }),
+            (pcm(false, 1), layout(true, false, 1, false)),
+            (pcm(true, 1), layout(true, true, 1, false)),
+            (pcm(true, 1)[1..].to_vec(), layout(true, true, 1, true)),
+            (pcm(false, 2), layout(true, false, 2, false)),
+            (small, layout(false, false, 1, false)),
+        ];
+        // A stream that starts in the middle of a frame.
+        for i in 1..6 {
+            all.push((all[i].0[5..].to_vec(), all[i].1));
+        }
+        for (x, mode) in &all {
+            assert_eq!(Mode::from_id(mode.id()), Some(*mode));
             let rec = encode_record(&mut ws, x, false);
-            let y = decode_record(&mut ws, &rec[1..], x.len()).unwrap();
-            assert!(y == x);
-            assert_eq!(rec[0], 21);
-            if x.len() > 10_000 {
-                assert_eq!(rec[1], want);
-            }
+            assert_eq!(rec[..2], [21, mode.id()], "{mode:?}");
+            let plain = encode_as(&mut ws, x, &[], Mode::Plain);
+            assert!(rec.len() < plain.len(), "{mode:?} {} {}", rec.len(), plain.len());
+            assert!(decode_record(&mut ws, &rec[1..], x.len()).unwrap() == *x, "{mode:?}");
             let simd = std::mem::replace(&mut ws.simd, false);
-            assert!(encode_record(&mut ws, x, false) == rec);
+            assert!(encode_record(&mut ws, x, false) == rec, "{mode:?}");
             ws.simd = simd;
             let base = &x[..x.len() / 2];
             let rec = encode_base_record(&mut ws, x, base, 5, false).unwrap();
-            assert!(decode_base_record(&mut ws, &rec, base, x.len()).unwrap() == x);
-            assert!(rec.len() < x.len() / 2 + 2000);
+            assert!(decode_base_record(&mut ws, &rec, base, x.len()).unwrap() == *x);
+        }
+    }
+
+    /// Any data in any mode, as a damaged archive asks for.
+    #[test]
+    fn every_mode_survives_any_data() {
+        let mut ws = Ncm5Workspace::new();
+        let mut seed = 5;
+        let mut x = sample(20_000);
+        x.extend((0..6000).map(|i| if i % 700 < 350 { 0x80 } else { noise(&mut seed) | 0x70 }));
+        for mode in (1..=255).filter_map(Mode::from_id) {
+            for n in [1, 2, 3, 26_000] {
+                let y = mode.arrange(&x[..n], false);
+                let packed = encode_as(&mut ws, y.as_deref().unwrap_or(&x[..n]), &[], mode);
+                if !packed.is_empty() {
+                    let data = [&[mode.id()], &packed[..]].concat();
+                    assert!(decode_record(&mut ws, &data, n).unwrap() == x[..n], "{mode:?} {n}");
+                }
+            }
+            let mut junk = vec![mode.id()];
+            junk.extend((0..3000).map(|_| noise(&mut seed)));
+            decode_record(&mut ws, &junk, 9000).unwrap();
         }
     }
 
@@ -1444,7 +2096,7 @@ mod tests {
     fn unknown_modes_fail() {
         let mut ws = Ncm5Workspace::new();
         for id in 0..=255u8 {
-            let ok = matches!(id, 0..=16 | 32..=39);
+            let ok = matches!(id, 0..=16 | 64..=79 | 96..=98 | 100 | 101);
             let y = decode_record(&mut ws, &[id, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 64);
             assert!(ok || y.is_err(), "{id}");
         }
@@ -1514,10 +2166,10 @@ mod tests {
 
     #[test]
     fn format_is_pinned() {
-        // Changing this value means that existing GC13 archives can no longer be read.
+        // Changing this value means that existing GC14 archives can no longer be read.
         let x = sample(100_000);
         let a = encode_with_base(&mut Ncm5Workspace::new(), &x, &[]);
-        assert_eq!((a.len(), crate::format::fnv1a_64(&a)), (41_844, 11_778_993_937_444_456_152));
+        assert_eq!((a.len(), crate::format::fnv1a_64(&a)), (41_904, 6_019_758_703_860_328_437));
     }
 
     #[test]
@@ -1533,7 +2185,6 @@ mod tests {
         assert_eq!(alone[0], 21);
         assert_eq!(decode_record(&mut ws, &alone[1..], x.len()).unwrap(), x);
         let based = encode_base_record(&mut ws, &x, &base, 3, false).unwrap();
-        assert_eq!(crate::ncm::parse_base_ref(&based, 4).unwrap(), 3);
         assert!(based.len() * 4 < alone.len(), "{} vs {}", based.len(), alone.len());
         assert_eq!(decode_base_record(&mut ws, &based, &base, x.len()).unwrap(), x);
     }

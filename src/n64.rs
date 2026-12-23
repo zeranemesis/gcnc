@@ -4,6 +4,7 @@
 //! whole *segment*: consecutive streams plus the short gaps between them. Its raw side is the
 //! concatenation of all decompressed assets, always in cartridge (big-endian) order, so the neural
 //! coder sees long runs of plain data; its patch lists the items and their token overrides.
+use crate::disc_lz;
 use crate::mio0::{self, Layout, SlideMatcher};
 use crate::zlib_repack::{self as deflate, GzipMatcher};
 
@@ -19,6 +20,8 @@ pub enum Order {
     /// Not a cartridge of that console: a DS or GBA image, whose streams have no magic but are
     /// aligned to 4 bytes.
     Nitro,
+    /// An image of any other console.
+    Disc,
 }
 
 impl Order {
@@ -43,12 +46,13 @@ impl Order {
             1 => Ok(Self::Swap16),
             2 => Ok(Self::Swap32),
             3 => Ok(Self::Nitro),
+            4 => Ok(Self::Disc),
             _ => Err("bad N64 byte order".into()),
         }
     }
     fn width(self) -> usize {
         match self {
-            Self::Big | Self::Nitro => 1,
+            Self::Big | Self::Nitro | Self::Disc => 1,
             Self::Swap16 => 2,
             Self::Swap32 => 4,
         }
@@ -100,6 +104,8 @@ enum Frame {
     Lz11Pad = 12,
     /// DEFLATE without any header (Banjo-Tooie, Conker, `CSO` discs).
     Deflate = 13,
+    /// Formats without a magic number, see `disc_lz`.
+    Disc = 14,
 }
 
 impl Frame {
@@ -119,6 +125,7 @@ impl Frame {
             11 => Self::Lz10Pad,
             12 => Self::Lz11Pad,
             13 => Self::Deflate,
+            14 => Self::Disc,
             _ => return Err("bad N64 item".into()),
         })
     }
@@ -138,6 +145,7 @@ enum Stream {
     Slide(mio0::Parsed),
     /// Parsed stream, and the header bytes that cannot be recomputed.
     Deflate(deflate::RawDeflate, Vec<u8>),
+    Disc(disc_lz::Stream),
 }
 
 struct Asset {
@@ -152,6 +160,7 @@ impl Asset {
         match &self.stream {
             Stream::Slide(p) => &p.raw,
             Stream::Deflate(d, _) => d.raw(),
+            Stream::Disc(s) => &s.raw,
         }
     }
 }
@@ -301,6 +310,15 @@ fn asset_at(x: &[u8], i: usize, order: Order) -> Option<Asset> {
     if order == Order::Nitro {
         return nitro_at(x, i);
     }
+    if order == Order::Disc {
+        if let Some(s) = disc_lz::at(x, i) {
+            return Some(Asset {
+                frame: Frame::Disc,
+                len: s.len,
+                stream: Stream::Disc(s),
+            });
+        }
+    }
     let known = if is_candidate(x, i) { parse_asset(&x[i..]) } else { None };
     let a = match known {
         Some(a) => a,
@@ -315,7 +333,7 @@ fn asset_at(x: &[u8], i: usize, order: Order) -> Option<Asset> {
         None => return None,
     };
     let min = match a.stream {
-        Stream::Slide(_) => MIN_SLIDE,
+        Stream::Slide(_) | Stream::Disc(_) => MIN_SLIDE,
         // A checksum proves even a short stream.
         Stream::Deflate(..) if matches!(a.frame, Frame::Gzip | Frame::Zlib) => MIN_SLIDE,
         Stream::Deflate(..) => MIN_DEFLATE,
@@ -357,10 +375,11 @@ fn scan_with(x: &[u8], threads: usize, find: &(impl Fn(&[u8], usize) -> Option<A
     out
 }
 
-/// Segments of DEFLATE streams (zlib, gzip or without header) in the image of any other console.
+/// Segments of DEFLATE streams (zlib, gzip or without header) and of the formats of `disc_lz` in the
+/// image of any other console.
 /// Unlike `segments`, a hit needs no known cartridge around it: checksums or complete Huffman
 /// codes prove it.
-pub fn deflate_segments(x: &[u8], multi: bool, threads: usize) -> Vec<(usize, usize)> {
+pub fn disc_segments(x: &[u8], multi: bool, threads: usize) -> Vec<(usize, usize)> {
     let found = scan_with(x, threads, &|x, i| {
         let likely = match x[i] {
             0x1F | 0x78 => is_candidate(x, i) || deflate::looks_like_deflate(x, i),
@@ -368,7 +387,15 @@ pub fn deflate_segments(x: &[u8], multi: bool, threads: usize) -> Vec<(usize, us
         };
         if likely { asset_at(x, i, Order::Big) } else { None }
     });
-    group(x, found, Order::Big, multi)
+    // Whatever a stream without a magic number covers cannot hold another one.
+    let known = disc_lz::scan(x, threads);
+    let mut found = found;
+    found.retain(|f| {
+        let i = known.partition_point(|k| k.1 <= f.0);
+        known.get(i).is_none_or(|k| k.0 >= f.1)
+    });
+    found.extend(known);
+    group(x, disc_lz::disjoint(found), Order::Disc, multi)
 }
 
 /// Split an image into segments: `(start, end)` ranges to hand to `unpack`, sorted and disjoint.
@@ -495,6 +522,7 @@ fn get_varint(p: &mut &[u8]) -> Result<usize, String> {
 pub struct N64Workspace {
     slide: SlideMatcher,
     gzip: GzipMatcher,
+    disc: disc_lz::Workspace,
 }
 
 /// Encoder settings that worked for the previous asset: slide, DEFLATE, DS slide.
@@ -507,6 +535,7 @@ fn encode_asset(ws: &mut N64Workspace, a: &Asset, hint: &mut Hint) -> Vec<u8> {
             mio0::encode_patch(&mut ws.slide, p, &mut hint.2)
         }
         Stream::Slide(p) => mio0::encode_patch(&mut ws.slide, p, &mut hint.0),
+        Stream::Disc(s) => disc_lz::encode_patch(&mut ws.disc, s),
         Stream::Deflate(d, header) => {
             let mut patch = Vec::new();
             match a.frame {
@@ -535,6 +564,9 @@ fn decode_asset(
             out.resize(out.len().next_multiple_of(4), 0);
         }
         return Ok(out);
+    }
+    if frame == Frame::Disc {
+        return disc_lz::decode(&mut ws.disc, raw, patch);
     }
     let size = (raw.len() as u32).to_be_bytes();
     let head = match frame {
@@ -581,7 +613,13 @@ pub fn unpack(ws: &mut N64Workspace, original: &[u8], order: Order) -> Option<(V
         if let Some(a) = asset_at(&x, i, order) {
             let p = encode_asset(ws, &a, &mut hint);
             let small = p.len() * 2 < a.len;
-            if small && decode_asset(ws, a.frame, a.raw(), &p).is_ok_and(|y| y == x[i..i + a.len]) {
+            let exact = |ws: &mut N64Workspace| match &a.stream {
+                // The patch comes from comparing these tokens with the same model as the decoder's,
+                // so running it again would only cost time.
+                Stream::Disc(s) => disc_lz::original(s) == x[i..i + a.len],
+                _ => decode_asset(ws, a.frame, a.raw(), &p).is_ok_and(|y| y == x[i..i + a.len]),
+            };
+            if small && exact(ws) {
                 if literal > 0 {
                     put_varint(&mut patch, literal << 4);
                     literal = 0;

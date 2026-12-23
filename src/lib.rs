@@ -5,6 +5,7 @@ mod blz;
 mod coder;
 pub mod collection;
 mod dedup;
+mod disc_lz;
 mod dsp;
 mod expert;
 mod fast;

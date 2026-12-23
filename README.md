@@ -1,21 +1,22 @@
-# GCNC 0.24.0
+# GCNC 0.25.0
 
 See [Guide français](docs/GUIDE-FR.md) and [local measurements](docs/RESULTATS.html).
 Cross-platform deterministic pure-integer neural compressor targeting Windows (`x64`, `x86`, `arm64`),
 Linux, macOS, Android (API 26+, 16 KiB page-aligned `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`),
 iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
 
-## Neural engine v5 (`GC13` / `ncm`) in 0.24
+## Neural engine v5 (`GC14` / `ncm`) in 0.25
 
 - **NCM v5 (`src/ncm5.rs`)**: online-learned pure-integer logistic mixing, no LZ77 and no embedded weights. One generic coder
   serves encoding and decoding, with scalar and AVX2 paths tested bit-identical (the NEON path is written but not run yet). Records 21 (standalone) and 22 (with a base).
-- **ADPCM sound**: IMA blocks follow the decoder step and an online linear prediction, DSP blocks their frame scale.
+- **Sound**: online linear neurons follow the decoder of IMA, ADX, DTK, DSP, N64 and JAudio ADPCM, and predict 8 and 16-bit PCM.
 - **Cartridge streams**: N64 `MIO0`/`Yay0`/`Yaz0`/gzip/zlib/headerless DEFLATE, DS and GBA `LZ10`/`LZ11`, DS `BLZ` programs,
   all rebuilt byte for byte (`src/n64.rs`, `src/mio0.rs`, `src/blz.rs`).
 - **DEFLATE streams** (zlib, gzip, headerless) are isolated in every kind of image before any cut.
 - **`.zip`, `.gcz` and GameCube `.rvz` inputs** are opened in place. The archive holds the inner game, not its wrapper.
 - **`gcnc folder <games> <archives> [threads]`** packs a whole folder, groups similar games and resumes. Sources are only read.
-- 0.24 reads every earlier format. **0.23 cannot read `GC13`.** See the [release notes](docs/RELEASE-NOTES-0.24.0.md).
+- **GameCube LZ formats** without a signature (Okumura LZSS, Mario Party archives, PRS) are unpacked and rebuilt byte for byte (`src/disc_lz.rs`).
+- 0.25 reads `GC12` and earlier. It refuses `GC13`, written only by the 0.24 test version. See the [release notes](docs/RELEASE-NOTES-0.25.0.md).
 
 ## 100% Pure-Integer Neural Engine (`GC12` / `ncm`) in 0.23
 

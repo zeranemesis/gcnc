@@ -14,6 +14,8 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const V14: &[u8; 4] = b"GC14";
+/// Never released: its model of the data was replaced before the first download.
 const V13: &[u8; 4] = b"GC13";
 const V12: &[u8; 4] = b"GC12";
 const V11: &[u8; 4] = b"GC11";
@@ -65,7 +67,7 @@ fn batches<T>(
 // GCA3 and GCA4 bind their format identifier to the directory checksum. A
 // damaged version byte cannot silently switch an archive to an older decoder.
 fn directory_hash(dir: &[u8], magic: &[u8; 4]) -> [u8; 32] {
-    if magic == V12 || magic == V13 {
+    if magic == V12 || magic == V14 {
         return Sha256::new()
             .chain_update(magic)
             .chain_update(dir)
@@ -1186,7 +1188,10 @@ impl Index {
         f.rewind()?;
         let mut magic = [0; 4];
         f.read_exact(&mut magic)?;
-        if &magic != V13
+        if &magic == V13 {
+            return Err("GC13 archives come from a test version: extract them with gcnc 0.24.0".into());
+        }
+        if &magic != V14
             && &magic != V12
             && &magic != V11
             && &magic != V10
@@ -1200,7 +1205,7 @@ impl Index {
             && &magic != AUTO
             && &magic != MAGIC
         {
-            return Err("expected GCA1..GCA9, or GC10..GC13".into());
+            return Err("expected GCA1..GCA9, or GC10..GC14".into());
         }
         let end = f.seek(SeekFrom::End(-40))?;
         let mut footer = [0; 40];
@@ -1542,7 +1547,8 @@ pub fn detect(f: &mut File) -> Result<bool> {
         || &b == V10
         || &b == V11
         || &b == V12
-        || &b == V13)
+        || &b == V13
+        || &b == V14)
 }
 pub fn restore(
     f: &mut File,
@@ -1574,7 +1580,7 @@ fn json_escape(s: &str) -> String {
     out.push('"');
     out
 }
-/// Automatically enrich `map.parts` for 100% pure-neural `GC13`:
+/// Automatically enrich `map.parts` for 100% pure-neural `GC14`:
 /// 1. Detect top-level `Yaz0`, `LZ11/CPRS`, `LZ10` (e.g. NDS `.carc`), and `zlib` files.
 /// 2. Scan large non-container data slices in parallel to isolate embedded `Yaz0`, `CPRS+LZ11`,
 ///    and RFC 1950 `zlib` streams (validated by exact Adler-32!) inside ANY PC/console archive.
@@ -1748,7 +1754,7 @@ fn ncm_enrich_containers(x: &[u8], map: &mut Map, ctr: bool, threads: usize) {
     map.parts = split_lists.into_iter().flatten().collect();
 }
 
-/// 100% Pure-Integer Neural Context Mixing (`GC13`):
+/// 100% Pure-Integer Neural Context Mixing (`GC14`):
 /// Automatic bijective extraction of embedded compressed streams (`Yaz0`, `LZ11/CPRS`, `LZ10`, `zlib/DEFLATE`)
 /// + GameCube `LFG` (`Record 7`) + global deduplication + 100% pure-neural `NCM` (`Record 21` / `Record 22`).
 /// Zero LZ77, zero static weight tables, 100% bit-exact SIMD AVX2/NEON/WASM/scalar.
@@ -1834,7 +1840,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                 if let Some(order) = n64 {
                     map.split_n64(&buf, order, multi, threads);
                 } else {
-                    map.split_deflate(&buf, multi, threads);
+                    map.split_disc(&buf, multi, threads);
                 }
                 off += buf.len() as u64;
                 let keys = format::parallel_map(map.parts.len(), threads, |i| {
@@ -1886,7 +1892,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
     let mut base_pool_bytes = 0usize;
 
     let mut dst = std::io::BufWriter::with_capacity(256 * 1024, dst);
-    dst.write_all(V13)?;
+    dst.write_all(V14)?;
     put(&mut games, inputs.len())?;
 
     for (name, mut src) in inputs {
@@ -1937,7 +1943,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
             if let Some(order) = n64 {
                 map.split_n64(&x, order, multi, threads);
             } else {
-                map.split_deflate(&x, multi, threads);
+                map.split_disc(&x, multi, threads);
             }
             offset += x.len() as u64;
 
@@ -2601,7 +2607,7 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
     }
     dst.write_all(&games)?;
     dst.write_all(&(games.len() as u64).to_le_bytes())?;
-    dst.write_all(&directory_hash(&games, V13))?;
+    dst.write_all(&directory_hash(&games, V14))?;
     dst.flush()?;
     let dst = dst.into_inner().map_err(|e| e.into_error())?;
     drop(ids);
@@ -2670,7 +2676,7 @@ pub fn run(args: &[String]) -> Result<()> {
         let out_size = tmp.as_file().metadata()?.len();
         tmp.persist_noclobber(path).map_err(|e| e.error)?;
         println!(
-            "wrote {} ({out_size} bytes) in {:.2}s [100% pure-neural GC13]",
+            "wrote {} ({out_size} bytes) in {:.2}s [100% pure-neural GC14]",
             path.display(),
             t.elapsed().as_secs_f64()
         );
@@ -3329,7 +3335,7 @@ mod shared_tests {
         x.extend((0..50_001u32).map(|i| (i / 5) as u8));
         for multi in [false, true] {
             let mut map = Map::scan_layout_ncm(&x, multi.into());
-            map.split_deflate(&x, multi, 2);
+            map.split_disc(&x, multi, 2);
             let mut at = 0;
             for p in &map.parts {
                 assert!(p.start == at && p.end > at);
@@ -3486,9 +3492,9 @@ mod shared_tests {
         let b4 = std::fs::read(&a4).unwrap();
         assert_eq!(
             b1, b4,
-            "GC13 archive must be bit-identical across thread counts"
+            "GC14 archive must be bit-identical across thread counts"
         );
-        assert_eq!(&b1[..4], V13);
+        assert_eq!(&b1[..4], V14);
 
         // 2. Full restore + random Reader::read_at on both games
         let mut f = File::open(&a1).unwrap();
@@ -3512,7 +3518,7 @@ mod shared_tests {
         std::fs::write(&bad, &corrupted).unwrap();
         assert!(crate::integrity::verify(&bad.display().to_string(), None).is_err());
 
-        // 4. Automatic embedded container extraction (Yaz0 + LFG) inside GC13 pure-neural!
+        // 4. Automatic embedded container extraction (Yaz0 + LFG) inside GC14 pure-neural!
         let mut raw_asset = Vec::with_capacity(65_536);
         for i in 0..1024u32 {
             raw_asset.extend_from_slice(b"YAZ0_LEVEL_GEOM_VERTEX_HEADER___");
@@ -3556,7 +3562,7 @@ mod shared_tests {
         let arc_sz = std::fs::metadata(&a_disc).unwrap().len() as usize;
         assert!(
             arc_sz * 5 < disc.len(),
-            "expected >5:1 pure-neural GC13 with automatic Yaz0+LFG extraction, got {} -> {}",
+            "expected >5:1 pure-neural GC14 with automatic Yaz0+LFG extraction, got {} -> {}",
             disc.len(),
             arc_sz
         );

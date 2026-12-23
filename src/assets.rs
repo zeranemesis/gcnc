@@ -481,20 +481,20 @@ impl Map {
     }
     /// Isolate the DEFLATE streams of any other image, before ordinary cuts can break them. Videos
     /// and recognized containers stay as they are.
-    pub(crate) fn split_deflate(&mut self, x: &[u8], multi: bool, threads: usize) {
+    pub(crate) fn split_disc(&mut self, x: &[u8], multi: bool, threads: usize) {
         let taken: Vec<_> = self
             .parts
             .iter()
             .filter(|p| !p.video.is_empty() || p.container != Container::None)
             .map(|p| (p.start, p.end))
             .collect();
-        let segments = crate::n64::deflate_segments(x, multi, threads)
+        let segments = crate::n64::disc_segments(x, multi, threads)
             .into_iter()
             .filter(|&(s, e)| {
                 let i = taken.partition_point(|p| p.1 <= s);
                 taken.get(i).is_none_or(|p| p.0 >= e)
             })
-            .map(|(s, e)| (s, e, Container::N64(crate::n64::Order::Big)))
+            .map(|(s, e)| (s, e, Container::N64(crate::n64::Order::Disc)))
             .collect();
         self.overlay(segments);
     }

@@ -266,7 +266,7 @@ impl Drop for Worker {
 #[cfg(any(windows, unix))]
 fn workers(file: &File, index: &Arc<Index>) -> Vec<Worker> {
     let mut pool = Vec::new();
-    if &index.magic != b"GC13"
+    if &index.magic != b"GC14"
         && &index.magic != b"GC12"
         && &index.magic != b"GC11"
         && &index.magic != b"GC10"
