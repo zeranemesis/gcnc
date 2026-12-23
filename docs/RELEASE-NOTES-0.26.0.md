@@ -99,8 +99,18 @@ change de +2 % à la compression et de −3 % à l'extraction. Sur les mêmes bl
 et `brotli -q 11` 38,6 %.
 
 Repérage des flux LZ sur des disques entiers : F-Zero GX, 586 flux et 207 Mo ; Sonic Adventure 2 Battle, 1 770 et 177 Mo ;
-Mario Party 4, 9 110 et 195 Mo ; Sonic Heroes, 12 209 et 148 Mo ; Super Monkey Ball, 300 et 24 Mo. Ces flux donnent environ deux
-fois plus de données à traiter, donc plus de temps sur ces parties. Hors Super Monkey Ball, ces jeux n'ont pas encore été mesurés entiers.
+Mario Party 4, 9 110 et 195 Mo ; Sonic Heroes, 12 209 et 148 Mo ; Super Monkey Ball, 300 et 24 Mo. Une fois déballés, ils donnent environ deux
+fois plus de données à traiter.
+
+Quatre grands disques entiers, une mesure par jeu et par version, prises à la suite sur le même PC. Les 4 jeux sont restitués à
+l'octet près par les deux versions.
+
+| Jeu | Original (Mo) | 0.24 (Mo) | **0.26 (Mo)** | Économie | Compression 0.24 → 0.26 | Extraction 0.24 → 0.26 |
+|---|---:|---:|---:|---:|---:|---:|
+| Mario Party 4 | 607.3 | 292.6 | **240.7** | 60.4 % | 260.3 → 263.3 s | 118.3 → 98.7 s |
+| Sonic Heroes | 1348.7 | 896.1 | **822.2** | 39.0 % | 1236.3 → 1189.1 s | 509.0 → 496.5 s |
+| Sonic Adventure 2 Battle | 1451.3 | 1006.4 | **912.0** | 37.2 % | 1375.6 → 1287.4 s | 577.6 → 547.4 s |
+| F-Zero GX | 1542.2 | 1205.3 | **1096.5** | 28.9 % | 1705.2 → 1601.8 s | 687.5 → 646.1 s |
 
 ## Limites
 
