@@ -13,9 +13,9 @@
    - N64 : `MIO0`, `Yay0`, `Yaz0`, gzip, zlib et DEFLATE sans en-tête, dans les trois ordres d'octets ;
    - DS et GBA : `LZ10`, `LZ11`, et les programmes DS compressés à l'envers (`BLZ`).
    - toutes les autres images : DEFLATE (zlib, gzip ou sans en-tête), cherché avant tout découpage.
-4. **Entrées `.zip` et `.gcz`** : le jeu contenu est lu directement. L'archive contient le jeu, **pas
+4. **Entrées `.zip`, `.gcz` et `.rvz` (GameCube)** : le jeu contenu est lu directement. L'archive contient le jeu, **pas
    l'enveloppe** : la restauration rend l'image du disque ou de la cartouche à l'octet près, sans refaire
-   le fichier `.zip` ou `.gcz`.
+   le fichier `.zip`, `.gcz` ou `.rvz`.
 5. **`gcnc folder <jeux> <archives> [threads]`** : compresse tout un dossier, regroupe les jeux qui se
    ressemblent et reprend où il s'était arrêté. Le dossier des jeux est seulement lu.
 
@@ -60,12 +60,13 @@ sont maintenant déballés, ce qui donne environ deux fois plus de données à t
 | Donkey Konga | 263.0 | 230.9 | **208.8** | 20.6 % | 428.4 → 295.0 s | 173.3 → 124.2 s |
 
 Hors tableau, faute de mesure avec la 0.23 : `Mario Golf - Toadstool Tour (USA).gcz`, 1 406 Mo → 798 Mo, compression en
-587 s, extraction de l'image de 1 460 Mo en 246 s.
+587 s, extraction de l'image de 1 460 Mo en 246 s. `Mario-Party-5-Europe-En-Fr-De-Es-It.rvz`, 833 Mo → 507 Mo, compression en 478 s,
+extraction en 199 s. Ses 16 390 secteurs de bourrage reconstruits suivent tous la formule de Nintendo.
 
 ## Limites
 
 - Les données déjà compressées avec perte (son ADPCM, vidéos Bink et VX) contiennent peu de redondance.
   Sur les 23 jeux, les blocs qui rétrécissent de moins de 20 % pèsent à eux seuls environ 23 % de la taille
   d'origine, en moyenne. Même si tout le reste tombait à zéro, l'économie moyenne plafonnerait vers 77 %.
-- Les images `.rvz` sont acceptées, mais pas déballées : le gain y est faible.
+- Les `.rvz` de Wii sont archivés tels quels, sans être déballés.
 - Les chemins ARM NEON et WebAssembly du moteur v5 n'ont pas été exécutés pour cette version.
