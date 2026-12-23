@@ -12,7 +12,7 @@ iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
 - **Sound**: online linear neurons follow the decoder of IMA, ADX, DTK, DSP, N64 and JAudio ADPCM, and predict 8 and 16-bit PCM.
 - **Cartridge streams**: N64 `MIO0`/`Yay0`/`Yaz0`/gzip/zlib/headerless DEFLATE, DS and GBA `LZ10`/`LZ11`, DS `BLZ` programs,
   all rebuilt byte for byte (`src/n64.rs`, `src/mio0.rs`, `src/blz.rs`).
-- **RNC ProPack** streams (methods 1 and 2) are unpacked and rebuilt byte for byte (`src/rnc.rs`).
+- **RNC ProPack** (methods 1 and 2) and **RefPack** (Electronic Arts) streams are unpacked and rebuilt byte for byte (`src/rnc.rs`, `src/refpack.rs`).
 - **DEFLATE streams** (zlib, gzip, headerless) are isolated in every kind of image before any cut.
 - **`.zip`, `.gcz` and GameCube `.rvz` inputs** are opened in place. The archive holds the inner game, not its wrapper.
 - **`gcnc folder <games> <archives> [threads]`** packs a whole folder, groups similar games and resumes. Sources are only read.

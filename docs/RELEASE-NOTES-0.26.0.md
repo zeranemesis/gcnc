@@ -4,6 +4,19 @@
 
 Les versions 0.24 et 0.25 étaient des essais. Voir aussi les [nouveautés de la 0.24](RELEASE-NOTES-0.24.0.md), toutes conservées.
 
+## Économie moyenne sur une bibliothèque
+
+Tirage régulier dans des listes triées par nom (un jeu sur six pour la N64, un sur quatre-vingts pour la DS), sans choisir les jeux.
+Moyenne simple, avec la 0.26 :
+
+| Console | Jeux | Économie moyenne | Meilleur | Moins bon |
+|---|---:|---:|---:|---:|
+| Nintendo 64 | 54 | **39.1 %** | 78 % | 7 % |
+| Nintendo DS | 48 | **59.9 %** | 97 % | 17 % |
+
+Les archives de ce tirage ont été relues par le programme à la création, mais les jeux n'ont pas été extraits un par un.
+Dans les jeux les moins réduits, ce sont surtout des vidéos (Bink, VX, MODS) et du son déjà compressés avec perte.
+
 ## Nouveau depuis la 0.25 : flux RNC
 
 Les flux **RNC ProPack** (méthodes 1 et 2), courants sur Nintendo 64, sont déballés puis reconstruits à l'octet près
@@ -26,6 +39,21 @@ choisis parmi ceux qui contiennent du RNC : ce n'est pas une moyenne de biblioth
 | Knockout Kings 2000 (USA) | 16.8 | 11.8 | **10.6** | 14.7 → 17.4 s | 7.2 → 8.2 s |
 
 La plupart de ces jeux prennent plus de temps : une fois déballées, leurs données sont jusqu'à trois fois plus grosses.
+
+## Nouveau depuis la 0.25 : flux RefPack
+
+Les flux **RefPack** (`10 FB`) des jeux Electronic Arts sont aussi déballés puis reconstruits à l'octet près (`src/refpack.rs`).
+Sur huit cartouches, 9 542 flux ont été essayés et tous sont reproduits, plus de 98 % sans aucune correction. RefPack occupe
+25 à 57 % de l'image dans 11 des 324 images N64 examinées. Aucun flux n'a été trouvé dans 53 disques GameCube ni dans 152 jeux DS.
+
+| Jeu | Original (Mo) | 0.25 (Mo) | **0.26 (Mo)** | Compression 0.25 → 0.26 | Extraction 0.25 → 0.26 |
+|---|---:|---:|---:|---:|---:|
+| Supercross 2000 (USA) | 16.8 | 13.4 | **12.1** | 15.3 → 20.3 s | 6.6 → 10.2 s |
+| NHL 99 (USA) | 12.6 | 11.1 | **10.5** | 14.2 → 11.1 s | 5.8 → 5.2 s |
+| NBA Live 2000 (USA) | 16.8 | 11.5 | **11.2** | 17.9 → 17.1 s | 7.4 → 8.4 s |
+| World Cup 98 (USA) | 12.6 | 10.6 | **9.5** | 10.5 → 13.0 s | 5.1 → 6.2 s |
+| FIFA 99 (USA) | 16.8 | 12.9 | **12.7** | 11.6 → 12.7 s | 5.6 → 6.2 s |
+| WCW Mayhem (USA) | 16.8 | 12.1 | **11.5** | 17.8 → 19.3 s | 7.5 → 8.4 s |
 
 ## Nouveautés de la 0.25
 
@@ -74,5 +102,5 @@ fois plus de données à traiter, donc plus de temps sur ces parties. Hors Super
 ## Limites
 
 - Metroid Prime 2 (LZO), Viewtiful Joe et Sonic Riders gardent leurs données compressées telles quelles.
-- Les 113 tests passent avec AVX2 et sans AVX2 sous Windows x64. Les chemins ARM NEON, WebAssembly et les versions 32 bits n'ont pas été exécutés.
+- Les 115 tests passent avec AVX2 et sans AVX2 sous Windows x64. Les chemins ARM NEON, WebAssembly et les versions 32 bits n'ont pas été exécutés.
 - Les autres limites de la 0.24 restent valables.
