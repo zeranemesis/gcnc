@@ -1,10 +1,33 @@
-# GCNC 0.25.0 — Notes de version
+# GCNC 0.26.0 — Notes de version
 
 **Compresseur neuronal sans perte (`GC14` / NCM v5 révisé)**
 
-La 0.24 était une version d'essai. Voir aussi ses [nouveautés](RELEASE-NOTES-0.24.0.md), toutes conservées.
+Les versions 0.24 et 0.25 étaient des essais. Voir aussi les [nouveautés de la 0.24](RELEASE-NOTES-0.24.0.md), toutes conservées.
 
-## Nouveautés
+## Nouveau depuis la 0.25 : flux RNC
+
+Les flux **RNC ProPack** (méthodes 1 et 2), courants sur Nintendo 64, sont déballés puis reconstruits à l'octet près
+(`src/rnc.rs`). Le programme d'origine est rejoué, d'après l'étude publiée dans
+[rnc_propack_source](https://github.com/lab313ru/rnc_propack_source). Sur huit cartouches, les 31 176 flux trouvés sont tous
+reproduits avec un seul octet de réglage chacun. RNC occupe plus de 5 % de l'image dans 29 des 324 images N64 examinées.
+
+Une mesure par jeu, Intel N100, 4 cœurs, lecture sur le disque réseau. Les 8 jeux sont restitués à l'octet près. Ils sont
+choisis parmi ceux qui contiennent du RNC : ce n'est pas une moyenne de bibliothèque.
+
+| Jeu | Original (Mo) | 0.25 (Mo) | **0.26 (Mo)** | Compression 0.25 → 0.26 | Extraction 0.25 → 0.26 |
+|---|---:|---:|---:|---:|---:|
+| Duke Nukem 64 (USA) | 8.4 | 7.0 | **5.9** | 13.2 → 15.4 s | 5.8 → 6.8 s |
+| Iggy's Reckin' Balls (USA) | 8.4 | 3.7 | **3.1** | 3.2 → 5.7 s | 1.6 → 2.7 s |
+| Armorines - Project S.W.A.R.M. (USA) | 16.8 | 12.6 | **11.1** | 16.5 → 18.0 s | 7.0 → 8.3 s |
+| Bug's Life, A (USA) | 12.6 | 10.4 | **8.8** | 14.2 → 18.7 s | 6.2 → 8.6 s |
+| Turok - Dinosaur Hunter (U) (V1.2) [!] | 8.4 | 7.1 | **6.2** | 11.8 → 10.8 s | 4.9 → 5.1 s |
+| Tom Clancy's Rainbow Six (USA) | 16.8 | 12.9 | **10.9** | 14.3 → 22.2 s | 6.7 → 9.7 s |
+| WWF - War Zone (USA) | 12.6 | 10.7 | **9.4** | 14.5 → 22.6 s | 6.1 → 10.4 s |
+| Knockout Kings 2000 (USA) | 16.8 | 11.8 | **10.6** | 14.7 → 17.4 s | 7.2 → 8.2 s |
+
+La plupart de ces jeux prennent plus de temps : une fois déballées, leurs données sont jusqu'à trois fois plus grosses.
+
+## Nouveautés de la 0.25
 
 1. **Son** : des neurones linéaires, entraînés à chaque échantillon, suivent maintenant le décodeur de chaque format :
    - ADX (CRI), en mono et en stéréo ;
@@ -22,9 +45,9 @@ La 0.24 était une version d'essai. Voir aussi ses [nouveautés](RELEASE-NOTES-0
 
 - Les archives `GC12` et antérieures restent lisibles.
 - **Les archives `GC13`, produites par la version d'essai 0.24, sont refusées** avec un message clair. Extrayez-les avec la 0.24.
-- Les versions précédentes ne lisent pas `GC14`.
+- Les versions antérieures à la 0.25 ne lisent pas `GC14`. La 0.25 refuse les archives 0.26 qui contiennent des flux RNC.
 
-## Mesures
+## Mesures de la 0.25
 
 Sept jeux entiers lus directement sur le disque réseau, sur un Intel N100 (4 cœurs), une seule mesure par jeu. Chaque jeu a
 été restauré et comparé octet par octet à l'original : 7 sur 7 identiques. Les six premiers temps de la 0.24 viennent
@@ -51,5 +74,5 @@ fois plus de données à traiter, donc plus de temps sur ces parties. Hors Super
 ## Limites
 
 - Metroid Prime 2 (LZO), Viewtiful Joe et Sonic Riders gardent leurs données compressées telles quelles.
-- Les chemins ARM NEON et WebAssembly du moteur v5 n'ont pas été exécutés pour cette version.
+- Les 113 tests passent avec AVX2 et sans AVX2 sous Windows x64. Les chemins ARM NEON, WebAssembly et les versions 32 bits n'ont pas été exécutés.
 - Les autres limites de la 0.24 restent valables.

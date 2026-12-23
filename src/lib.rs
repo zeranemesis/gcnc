@@ -35,6 +35,7 @@ mod pcm;
 mod positions;
 mod ppc_filter;
 mod rvz;
+mod rnc;
 mod scan_net;
 mod scan_symbols;
 mod selector;

@@ -6,6 +6,7 @@
 //! coder sees long runs of plain data; its patch lists the items and their token overrides.
 use crate::disc_lz;
 use crate::mio0::{self, Layout, SlideMatcher};
+use crate::rnc;
 use crate::zlib_repack::{self as deflate, GzipMatcher};
 
 /// Order of the bytes in a dump. Content decides: file extensions are often wrong.
@@ -71,6 +72,8 @@ impl Order {
 const MIN_DEFLATE: usize = 128;
 /// Smallest slide stream accepted; these have a real magic and a full header.
 const MIN_SLIDE: usize = 24;
+/// Smallest RNC stream accepted, header included: two checksums prove it.
+const MIN_RNC: usize = 24;
 /// Largest decompressed asset accepted.
 const MAX_RAW: usize = 8 << 20;
 /// Shorter gaps between two streams stay in their segment as literal items.
@@ -106,6 +109,8 @@ enum Frame {
     Deflate = 13,
     /// Formats without a magic number, see `disc_lz`.
     Disc = 14,
+    /// RNC ProPack, both methods.
+    Rnc = 15,
 }
 
 impl Frame {
@@ -126,6 +131,7 @@ impl Frame {
             12 => Self::Lz11Pad,
             13 => Self::Deflate,
             14 => Self::Disc,
+            15 => Self::Rnc,
             _ => return Err("bad N64 item".into()),
         })
     }
@@ -146,6 +152,7 @@ enum Stream {
     /// Parsed stream, and the header bytes that cannot be recomputed.
     Deflate(deflate::RawDeflate, Vec<u8>),
     Disc(disc_lz::Stream),
+    Rnc(rnc::Stream),
 }
 
 struct Asset {
@@ -161,6 +168,7 @@ impl Asset {
             Stream::Slide(p) => &p.raw,
             Stream::Deflate(d, _) => d.raw(),
             Stream::Disc(s) => &s.raw,
+            Stream::Rnc(s) => &s.raw,
         }
     }
 }
@@ -169,6 +177,7 @@ impl Asset {
 fn is_candidate(x: &[u8], i: usize) -> bool {
     match x[i] {
         b'M' => x[i..].starts_with(b"MIO0"),
+        b'R' => x[i..].starts_with(b"RNC"),
         b'Y' => x[i..].starts_with(b"Yay0") || x[i..].starts_with(b"Yaz0"),
         0x11 => matches!(x.get(i + 1), Some(0x72 | 0x73)),
         0x1F => x[i..].starts_with(&[0x1F, 0x8B, 8]),
@@ -212,6 +221,10 @@ fn gzip_header_len(x: &[u8]) -> Option<usize> {
 fn parse_asset(x: &[u8]) -> Option<Asset> {
     if x.len() < 16 {
         return None;
+    }
+    if x[0] == b'R' {
+        let s = rnc::parse(x)?;
+        return Some(Asset { frame: Frame::Rnc, len: s.len, stream: Stream::Rnc(s) });
     }
     if let Some(layout) = Layout::detect(x) {
         let p = mio0::parse(x)?;
@@ -307,7 +320,7 @@ fn nitro_at(x: &[u8], i: usize) -> Option<Asset> {
 
 /// The container at `x[i..]`, if there is one worth isolating.
 fn asset_at(x: &[u8], i: usize, order: Order) -> Option<Asset> {
-    if order == Order::Nitro {
+    if order == Order::Nitro && x[i] != b'R' {
         return nitro_at(x, i);
     }
     if order == Order::Disc {
@@ -322,6 +335,7 @@ fn asset_at(x: &[u8], i: usize, order: Order) -> Option<Asset> {
     let known = if is_candidate(x, i) { parse_asset(&x[i..]) } else { None };
     let a = match known {
         Some(a) => a,
+        None if order == Order::Nitro => return None,
         None if deflate::looks_like_deflate(x, i) => {
             let d = deflate::parse_deflate(x, i, MAX_RAW)?;
             Asset {
@@ -335,6 +349,7 @@ fn asset_at(x: &[u8], i: usize, order: Order) -> Option<Asset> {
     let min = match a.stream {
         Stream::Slide(_) | Stream::Disc(_) => MIN_SLIDE,
         // A checksum proves even a short stream.
+        Stream::Rnc(_) => MIN_RNC,
         Stream::Deflate(..) if matches!(a.frame, Frame::Gzip | Frame::Zlib) => MIN_SLIDE,
         Stream::Deflate(..) => MIN_DEFLATE,
     };
@@ -382,7 +397,7 @@ fn scan_with(x: &[u8], threads: usize, find: &(impl Fn(&[u8], usize) -> Option<A
 pub fn disc_segments(x: &[u8], multi: bool, threads: usize) -> Vec<(usize, usize)> {
     let found = scan_with(x, threads, &|x, i| {
         let likely = match x[i] {
-            0x1F | 0x78 => is_candidate(x, i) || deflate::looks_like_deflate(x, i),
+            0x1F | 0x78 | b'R' => is_candidate(x, i) || deflate::looks_like_deflate(x, i),
             _ => deflate::looks_like_deflate(x, i),
         };
         if likely { asset_at(x, i, Order::Big) } else { None }
@@ -523,11 +538,12 @@ pub struct N64Workspace {
     slide: SlideMatcher,
     gzip: GzipMatcher,
     disc: disc_lz::Workspace,
+    rnc: rnc::Packer,
 }
 
-/// Encoder settings that worked for the previous asset: slide, DEFLATE, DS slide.
-type Hint = (mio0::Style, u8, mio0::Style);
-const HINT: Hint = (mio0::Style::Oldest, 9, mio0::Style::Nitro);
+/// Encoder settings that worked for the previous asset: slide, DEFLATE, DS slide, RNC.
+type Hint = (mio0::Style, u8, mio0::Style, [u8; 2]);
+const HINT: Hint = (mio0::Style::Oldest, 9, mio0::Style::Nitro, [0, 1]);
 
 fn encode_asset(ws: &mut N64Workspace, a: &Asset, hint: &mut Hint) -> Vec<u8> {
     match &a.stream {
@@ -536,6 +552,10 @@ fn encode_asset(ws: &mut N64Workspace, a: &Asset, hint: &mut Hint) -> Vec<u8> {
         }
         Stream::Slide(p) => mio0::encode_patch(&mut ws.slide, p, &mut hint.0),
         Stream::Disc(s) => disc_lz::encode_patch(&mut ws.disc, s),
+        // Refused when it is no smaller than the stream.
+        Stream::Rnc(s) => {
+            rnc::encode_patch(&mut ws.rnc, s, &mut hint.3).unwrap_or_else(|| vec![0; a.len])
+        }
         Stream::Deflate(d, header) => {
             let mut patch = Vec::new();
             match a.frame {
@@ -567,6 +587,9 @@ fn decode_asset(
     }
     if frame == Frame::Disc {
         return disc_lz::decode(&mut ws.disc, raw, patch);
+    }
+    if frame == Frame::Rnc {
+        return rnc::decode(&mut ws.rnc, raw, patch);
     }
     let size = (raw.len() as u32).to_be_bytes();
     let head = match frame {
@@ -617,6 +640,7 @@ pub fn unpack(ws: &mut N64Workspace, original: &[u8], order: Order) -> Option<(V
                 // The patch comes from comparing these tokens with the same model as the decoder's,
                 // so running it again would only cost time.
                 Stream::Disc(s) => disc_lz::original(s) == x[i..i + a.len],
+                Stream::Rnc(s) => rnc::original(s).is_some_and(|y| y == x[i..i + a.len]),
                 _ => decode_asset(ws, a.frame, a.raw(), &p).is_ok_and(|y| y == x[i..i + a.len]),
             };
             if small && exact(ws) {
@@ -717,7 +741,7 @@ pub(crate) mod tests {
                 },
             );
             print!("{order:?}");
-            for id in 1..14 {
+            for id in 1..16 {
                 let frame = Frame::from_id(id).unwrap();
                 let of: Vec<_> = parts.iter().filter(|p| p.0 == frame).collect();
                 if !of.is_empty() {
