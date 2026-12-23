@@ -12,7 +12,8 @@ iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
 - **ADPCM sound**: IMA blocks follow the decoder step and an online linear prediction, DSP blocks their frame scale.
 - **Cartridge streams**: N64 `MIO0`/`Yay0`/`Yaz0`/gzip/zlib/headerless DEFLATE, DS and GBA `LZ10`/`LZ11`, DS `BLZ` programs,
   all rebuilt byte for byte (`src/n64.rs`, `src/mio0.rs`, `src/blz.rs`).
-- **`.zip` inputs** are opened in place. The archive holds the inner game, not the zip wrapper.
+- **DEFLATE streams** (zlib, gzip, headerless) are isolated in every kind of image before any cut.
+- **`.zip` and `.gcz` inputs** are opened in place. The archive holds the inner game, not its wrapper.
 - **`gcnc folder <games> <archives> [threads]`** packs a whole folder, groups similar games and resumes. Sources are only read.
 - 0.24 reads every earlier format. **0.23 cannot read `GC13`.** See the [release notes](docs/RELEASE-NOTES-0.24.0.md).
 

@@ -12,8 +12,10 @@
 3. **Flux compressés des cartouches**, déballés puis reconstruits à l'octet près :
    - N64 : `MIO0`, `Yay0`, `Yaz0`, gzip, zlib et DEFLATE sans en-tête, dans les trois ordres d'octets ;
    - DS et GBA : `LZ10`, `LZ11`, et les programmes DS compressés à l'envers (`BLZ`).
-4. **Entrées `.zip`** : le jeu contenu est lu directement. L'archive contient le jeu, **pas
-   l'enveloppe zip** : la restauration rend le jeu à l'octet près, sans refaire le fichier zip.
+   - toutes les autres images : DEFLATE (zlib, gzip ou sans en-tête), cherché avant tout découpage.
+4. **Entrées `.zip` et `.gcz`** : le jeu contenu est lu directement. L'archive contient le jeu, **pas
+   l'enveloppe** : la restauration rend l'image du disque ou de la cartouche à l'octet près, sans refaire
+   le fichier `.zip` ou `.gcz`.
 5. **`gcnc folder <jeux> <archives> [threads]`** : compresse tout un dossier, regroupe les jeux qui se
    ressemblent et reprend où il s'était arrêté. Le dossier des jeux est seulement lu.
 
@@ -27,8 +29,8 @@
 23 jeux entiers, copiés en local le temps de la mesure, sur un Intel N100 (4 cœurs). Chaque jeu a été restauré et comparé
 par SHA-256 : 23 sur 23 identiques. Le temps de compression comprend la relecture de contrôle. Une seule mesure par jeu.
 Les 12 jeux DS viennent d'un tirage régulier dans la liste des zips ; les 3 GameCube ont été choisis à la main.
-Moyenne simple des 23 jeux : 41,3 % économisés avec la 0.23, 48,0 % avec la 0.24. Au total, compression en 1 064 s au
-lieu de 1 353 s, extraction en 465 s au lieu de 591 s. Banjo-Tooie et Gauntlet Legends sont plus lents : leurs flux DEFLATE
+Moyenne simple des 23 jeux : 41,3 % économisés avec la 0.23, 48,2 % avec la 0.24. Au total, compression en 1 076 s au
+lieu de 1 353 s, extraction en 470 s au lieu de 591 s. Banjo-Tooie et Gauntlet Legends sont plus lents : leurs flux DEFLATE
 sont maintenant déballés, ce qui donne environ deux fois plus de données à traiter.
 
 | Jeu | Original (Mo) | 0.23 (Mo) | **0.24 (Mo)** | Économisé | Compression 0.23 → 0.24 | Extraction 0.23 → 0.24 |
@@ -55,11 +57,15 @@ sont maintenant déballés, ce qui donne environ deux fois plus de données à t
 | Virtual Chess 64 (USA) | 4.2 | 2.7 | **2.6** | 39.2 % | 6.2 → 4.8 s | 3.1 → 2.5 s |
 | Crazy Taxi | 159.2 | 74.4 | **70.0** | 56.0 % | 145.8 → 102.3 s | 71.6 → 50.0 s |
 | WARIO WORLD | 271.1 | 187.8 | **166.5** | 38.6 % | 275.9 → 262.2 s | 121.9 → 107.2 s |
-| Donkey Konga | 263.0 | 230.9 | **217.9** | 17.1 % | 428.4 → 283.0 s | 173.3 → 119.2 s |
+| Donkey Konga | 263.0 | 230.9 | **208.8** | 20.6 % | 428.4 → 295.0 s | 173.3 → 124.2 s |
+
+Hors tableau, faute de mesure avec la 0.23 : `Mario Golf - Toadstool Tour (USA).gcz`, 1 406 Mo → 798 Mo, compression en
+587 s, extraction de l'image de 1 460 Mo en 246 s.
 
 ## Limites
 
-- Les données déjà compressées avec perte (son ADPCM, textures, vidéo) contiennent peu de
-  redondance. Aucun réglage sans perte n'atteint 90 % en moyenne sur une ludothèque entière.
-- Les images `.rvz` et `.gcz` sont acceptées, mais pas déballées : le gain y est faible.
+- Les données déjà compressées avec perte (son ADPCM, vidéos Bink et VX) contiennent peu de redondance.
+  Sur les 23 jeux, les blocs qui rétrécissent de moins de 20 % pèsent à eux seuls environ 23 % de la taille
+  d'origine, en moyenne. Même si tout le reste tombait à zéro, l'économie moyenne plafonnerait vers 77 %.
+- Les images `.rvz` sont acceptées, mais pas déballées : le gain y est faible.
 - Les chemins ARM NEON et WebAssembly du moteur v5 n'ont pas été exécutés pour cette version.
