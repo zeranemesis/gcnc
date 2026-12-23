@@ -2661,7 +2661,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     if args[1] == "ncm" {
         if args.len() < 5 {
-            return Err("usage: gcnc ncm <output.gcnc> <threads> <game1> [game2 ...]".into());
+            return Err("usage: native-neuro ncm <output.gcnc> <threads> <game1> [game2 ...]".into());
         }
         let path = Path::new(&args[2]);
         if path.try_exists()? {

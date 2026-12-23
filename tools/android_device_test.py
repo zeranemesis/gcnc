@@ -40,7 +40,7 @@ def main() -> None:
     info = a("shell", "echo model=$(getprop ro.product.model) abi=$(getprop ro.product.cpu.abi) android=$(getprop ro.build.version.release) sdk=$(getprop ro.build.version.sdk) pagesize=$(getconf PAGESIZE)")
     print(f"[android_test] Device: {info}")
 
-    pc_x64 = repo / "target" / "x86_64-pc-windows-msvc" / "release" / "gcnc.exe"
+    pc_x64 = repo / "target" / "x86_64-pc-windows-msvc" / "release" / "native-neuro.exe"
     android_bin = repo / "target" / "aarch64-linux-android" / "release" / "gcnc"
     qa_apk = repo / "target" / "android-qa" / "gcnc.apk"
     assert pc_x64.exists() and android_bin.exists() and qa_apk.exists()

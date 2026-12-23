@@ -1,6 +1,6 @@
 param([Parameter(Mandatory=$true)][string]$Archive, [string]$Manifeste, [string[]]$Originaux, [ValidateSet('x64','x86')][string]$Lecteur='x86')
 $ErrorActionPreference='Stop'
-$readerPath=Join-Path $PSScriptRoot "$Lecteur/gcnc.exe"
+$readerPath=Join-Path $PSScriptRoot "$Lecteur/native-neuro.exe"
 $archivePath=(Resolve-Path -LiteralPath $Archive).Path
 if (!$Manifeste) { $Manifeste="$archivePath.json" }
 function Get-GcncProofHash([string]$p) {

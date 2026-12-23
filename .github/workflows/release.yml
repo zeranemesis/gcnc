@@ -1,4 +1,4 @@
-name: GCNC Release
+name: Native Neuro Release
 
 on:
   push:
@@ -24,23 +24,23 @@ jobs:
           cargo build --release --locked --target x86_64-pc-windows-msvc
           cargo build --release --locked --target i686-pc-windows-msvc
           .\windows\gui.ps1
-          python tools/c_api_test.py target/x86_64-pc-windows-msvc/release/gcnc.exe
+          python tools/c_api_test.py target/x86_64-pc-windows-msvc/release/native-neuro.exe
       - name: Package Windows bundle
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}".TrimStart("v")
-          $dir = "dist/GCNC-$tag-Windows"
+          $dir = "dist/NativeNeuro-$tag-Windows"
           New-Item -ItemType Directory -Force -Path "$dir/x64","$dir/x86" | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/gcnc.exe,target/x86_64-pc-windows-msvc/release/gcnc_core.dll "$dir/x64/"
-          Copy-Item target/i686-pc-windows-msvc/release/gcnc.exe,target/i686-pc-windows-msvc/release/gcnc_core.dll "$dir/x86/"
-          Copy-Item target/GCNC-Windows.exe,include/gcnc.h,README.md,LICENSE,windows/Test-PC.cmd "$dir/"
+          Copy-Item target/x86_64-pc-windows-msvc/release/native-neuro.exe,target/x86_64-pc-windows-msvc/release/gcnc_core.dll "$dir/x64/"
+          Copy-Item target/i686-pc-windows-msvc/release/native-neuro.exe,target/i686-pc-windows-msvc/release/gcnc_core.dll "$dir/x86/"
+          Copy-Item target/NativeNeuro-Windows.exe,include/gcnc.h,README.md,LICENSE,windows/Test-PC.cmd "$dir/"
           if (Test-Path "docs/RELEASE-NOTES-$tag.md") { Copy-Item "docs/RELEASE-NOTES-$tag.md" "$dir/" }
           if (Test-Path "docs/GUIDE-FR.md") { Copy-Item "docs/GUIDE-FR.md" "$dir/" }
-          Compress-Archive -Path $dir -DestinationPath "dist/GCNC-$tag-Windows.zip" -Force
+          Compress-Archive -Path $dir -DestinationPath "dist/NativeNeuro-$tag-Windows.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: dist/GCNC-*-Windows.zip
+          path: dist/NativeNeuro-*-Windows.zip
 
   build-linux:
     name: Build Linux x64
@@ -53,15 +53,15 @@ jobs:
       - name: Build & test Linux x64
         run: |
           cargo build --release --locked --target x86_64-unknown-linux-gnu
-          python3 tools/c_api_test.py target/x86_64-unknown-linux-gnu/release/gcnc
+          python3 tools/c_api_test.py target/x86_64-unknown-linux-gnu/release/native-neuro
           TAG="${GITHUB_REF_NAME#v}"
-          mkdir -p "dist/gcnc-$TAG-linux-x64"
-          cp target/x86_64-unknown-linux-gnu/release/gcnc target/x86_64-unknown-linux-gnu/release/libgcnc_core.so include/gcnc.h README.md LICENSE "dist/gcnc-$TAG-linux-x64/"
-          tar -C dist -czf "dist/GCNC-$TAG-Linux-x64.tar.gz" "gcnc-$TAG-linux-x64"
+          mkdir -p "dist/native-neuro-$TAG-linux-x64"
+          cp target/x86_64-unknown-linux-gnu/release/native-neuro target/x86_64-unknown-linux-gnu/release/libgcnc_core.so include/gcnc.h README.md LICENSE "dist/native-neuro-$TAG-linux-x64/"
+          tar -C dist -czf "dist/NativeNeuro-$TAG-Linux-x64.tar.gz" "native-neuro-$TAG-linux-x64"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-release
-          path: dist/GCNC-*-Linux-x64.tar.gz
+          path: dist/NativeNeuro-*-Linux-x64.tar.gz
 
   build-macos:
     name: Build macOS ARM64
@@ -74,15 +74,15 @@ jobs:
       - name: Build & test macOS ARM64
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
-          python3 tools/c_api_test.py target/aarch64-apple-darwin/release/gcnc
+          python3 tools/c_api_test.py target/aarch64-apple-darwin/release/native-neuro
           TAG="${GITHUB_REF_NAME#v}"
-          mkdir -p "dist/gcnc-$TAG-macos-arm64"
-          cp target/aarch64-apple-darwin/release/gcnc target/aarch64-apple-darwin/release/libgcnc_core.dylib include/gcnc.h README.md LICENSE "dist/gcnc-$TAG-macos-arm64/"
-          tar -C dist -czf "dist/GCNC-$TAG-macOS-arm64.tar.gz" "gcnc-$TAG-macos-arm64"
+          mkdir -p "dist/native-neuro-$TAG-macos-arm64"
+          cp target/aarch64-apple-darwin/release/native-neuro target/aarch64-apple-darwin/release/libgcnc_core.dylib include/gcnc.h README.md LICENSE "dist/native-neuro-$TAG-macos-arm64/"
+          tar -C dist -czf "dist/NativeNeuro-$TAG-macOS-arm64.tar.gz" "native-neuro-$TAG-macos-arm64"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-release
-          path: dist/GCNC-*-macOS-arm64.tar.gz
+          path: dist/NativeNeuro-*-macOS-arm64.tar.gz
 
   build-android:
     name: Build Android 4 ABIs (16 KiB)
@@ -97,11 +97,11 @@ jobs:
           python3 tools/build_android.py
           TAG="${GITHUB_REF_NAME#v}"
           mkdir -p dist
-          tar -C target/apk -czf "dist/GCNC-$TAG-Android-libs-16KiB.tar.gz" lib
+          tar -C target/apk -czf "dist/NativeNeuro-$TAG-Android-libs-16KiB.tar.gz" lib
       - uses: actions/upload-artifact@v4
         with:
           name: android-release
-          path: dist/GCNC-*-Android-libs-16KiB.tar.gz
+          path: dist/NativeNeuro-*-Android-libs-16KiB.tar.gz
 
   publish:
     name: Publish GitHub Release
@@ -117,18 +117,19 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd release-assets
-          sha256sum * > "SHA256-GCNC-${GITHUB_REF_NAME#v}.txt"
+          sha256sum * > "SHA256-NativeNeuro-${GITHUB_REF_NAME#v}.txt"
       - name: Prepare release notes
         run: |
           VER="${GITHUB_REF_NAME#v}"
           if [ -f "docs/RELEASE-NOTES-$VER.md" ]; then
             cp "docs/RELEASE-NOTES-$VER.md" release-notes.md
           else
-            echo "GCNC $GITHUB_REF_NAME" > release-notes.md
+            echo "Native Neuro $GITHUB_REF_NAME" > release-notes.md
           fi
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: Native Neuro ${{ github.ref_name }}
           body_path: release-notes.md
           generate_release_notes: true
           files: release-assets/*

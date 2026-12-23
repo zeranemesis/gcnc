@@ -1,4 +1,4 @@
-"""Package GCNC release artifacts (Windows folder + ZIP, Android APK, Sources ZIP, SHA256)."""
+"""Package Native Neuro release artifacts (Windows folder + ZIP, Android APK, Sources ZIP, SHA256)."""
 from __future__ import annotations
 
 import hashlib
@@ -35,7 +35,7 @@ def zip_dir(src_dir: Path, dst_zip: Path, prefix: str = "") -> None:
 
 
 def build_windows_bundle() -> tuple[Path, Path]:
-    win_dir = OUT_ROOT / f"GCNC-{VERSION}-Windows"
+    win_dir = OUT_ROOT / f"NativeNeuro-{VERSION}-Windows"
     if win_dir.exists():
         shutil.rmtree(win_dir)
     for arch in ("x64", "x86", "arm64"):
@@ -47,7 +47,7 @@ def build_windows_bundle() -> tuple[Path, Path]:
         "arm64": REPO / "target" / "aarch64-pc-windows-msvc" / "release",
     }
     for arch, bdir in bins.items():
-        shutil.copy2(bdir / "gcnc.exe", win_dir / arch / "gcnc.exe")
+        shutil.copy2(bdir / "native-neuro.exe", win_dir / arch / "native-neuro.exe")
         shutil.copy2(bdir / "gcnc_core.dll", win_dir / arch / "gcnc_core.dll")
 
     # Copy optional CUDA pilot if present from 0.14 or local build
@@ -59,7 +59,7 @@ def build_windows_bundle() -> tuple[Path, Path]:
             shutil.copy2(pilot_cand, win_dir / "x64" / "gcnc-pilot.exe")
             break
 
-    shutil.copy2(REPO / "target" / "GCNC-Windows.exe", win_dir / "GCNC-Windows.exe")
+    shutil.copy2(REPO / "target" / "NativeNeuro-Windows.exe", win_dir / "NativeNeuro-Windows.exe")
     shutil.copy2(REPO / "include" / "gcnc.h", win_dir / "gcnc.h")
     shutil.copy2(REPO / "README.md", win_dir / "README.md")
     shutil.copy2(REPO / "LICENSE", win_dir / "LICENSE")
@@ -84,15 +84,15 @@ def build_windows_bundle() -> tuple[Path, Path]:
             lines.append(f"{sha256_file(p)}  {rel}")
     (win_dir / "SHA256.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    win_zip = OUT_ROOT / f"GCNC-{VERSION}-Windows.zip"
-    zip_dir(win_dir, win_zip, prefix=f"GCNC-{VERSION}-Windows")
+    win_zip = OUT_ROOT / f"NativeNeuro-{VERSION}-Windows.zip"
+    zip_dir(win_dir, win_zip, prefix=f"NativeNeuro-{VERSION}-Windows")
     return win_dir, win_zip
 
 
 def build_sources_zip() -> Path:
     import os
 
-    src_zip = OUT_ROOT / f"GCNC-{VERSION}-Sources.zip"
+    src_zip = OUT_ROOT / f"NativeNeuro-{VERSION}-Sources.zip"
     if src_zip.exists():
         src_zip.unlink()
     exclude_dirs = {"target", ".git", "__pycache__", ".venv"}
@@ -110,7 +110,7 @@ def build_sources_zip() -> Path:
 
 def build_android_apk() -> Path:
     src_apk = REPO / "target" / "android-release" / "gcnc.apk"
-    dst_apk = OUT_ROOT / f"GCNC-{VERSION}-Android.apk"
+    dst_apk = OUT_ROOT / f"NativeNeuro-{VERSION}-Android.apk"
     shutil.copy2(src_apk, dst_apk)
     return dst_apk
 
@@ -121,7 +121,7 @@ def main() -> None:
     src_zip = build_sources_zip()
 
     manifest_entries = [apk, src_zip, win_zip]
-    sha_txt = OUT_ROOT / f"SHA256-GCNC-{VERSION}.txt"
+    sha_txt = OUT_ROOT / f"SHA256-NativeNeuro-{VERSION}.txt"
     lines = [f"{sha256_file(p)}  {p.name}" for p in manifest_entries]
     sha_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

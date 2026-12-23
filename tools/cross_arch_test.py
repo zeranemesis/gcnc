@@ -26,9 +26,9 @@ def run(cmd: list[str], cwd: Path | None = None) -> str:
 
 def main() -> None:
     repo = Path(__file__).resolve().parent.parent
-    x64 = repo / "target" / "x86_64-pc-windows-msvc" / "release" / "gcnc.exe"
-    x86 = repo / "target" / "i686-pc-windows-msvc" / "release" / "gcnc.exe"
-    arm64 = repo / "target" / "aarch64-pc-windows-msvc" / "release" / "gcnc.exe"
+    x64 = repo / "target" / "x86_64-pc-windows-msvc" / "release" / "native-neuro.exe"
+    x86 = repo / "target" / "i686-pc-windows-msvc" / "release" / "native-neuro.exe"
+    arm64 = repo / "target" / "aarch64-pc-windows-msvc" / "release" / "native-neuro.exe"
 
     # 1. Verify all 7 cross-compiled targets exist (3 Windows + 4 Android)
     for exe in (x64, x86, arm64):

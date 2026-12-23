@@ -15,7 +15,7 @@ def run(*a):
     if p.returncode:
         raise RuntimeError(out)
     return (out, round(peak / 2 ** 20, 1))
-exe = pl.Path('target/release/gcnc.exe')
+exe = pl.Path('target/release/native-neuro.exe')
 
 def sha(p):
     with open(p, 'rb') as f:

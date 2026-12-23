@@ -1,4 +1,6 @@
-# GCNC 0.26.0
+# Native Neuro 0.26.0
+
+*Formerly GCNC. Archives keep the `.gcnc` extension, and the C library keeps its `gcnc_` names.*
 
 See [Guide français](docs/GUIDE-FR.md) and [local measurements](docs/RESULTATS.html).
 Cross-platform deterministic pure-integer neural compressor targeting Windows (`x64`, `x86`, `arm64`),
@@ -15,13 +17,13 @@ iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
 - **RNC ProPack** (methods 1 and 2) and **RefPack** (Electronic Arts) streams are unpacked and rebuilt byte for byte (`src/rnc.rs`, `src/refpack.rs`).
 - **DEFLATE streams** (zlib, gzip, headerless) are isolated in every kind of image before any cut.
 - **`.zip`, `.gcz` and GameCube `.rvz` inputs** are opened in place. The archive holds the inner game, not its wrapper.
-- **`gcnc folder <games> <archives> [threads]`** packs a whole folder, groups similar games and resumes. Sources are only read.
+- **`native-neuro folder <games> <archives> [threads]`** packs a whole folder, groups similar games and resumes. Sources are only read.
 - **GameCube LZ formats** without a signature (Okumura LZSS, Mario Party archives, PRS) are unpacked and rebuilt byte for byte (`src/disc_lz.rs`).
 - 0.26 reads `GC12` and earlier. It refuses `GC13`, written only by the 0.24 test version. See the [release notes](docs/RELEASE-NOTES-0.26.0.md).
 
 ## 100% Pure-Integer Neural Engine (`GC12` / `ncm`) in 0.23
 
-- **1-click automatic mode**: `gcnc <game1> [game2 ...]` (or default mode in Windows Launcher & Android APK) automatically detects and bijectively unpacks embedded `Yaz0`, `LZ11`/`CPRS`, `LZ10`, `zlib`/`DEFLATE`, GameCube `LFG`, and `THP` MJPEG streams, globally deduplicates them, and re-compresses everything with **100% pure-integer Neural Context Mixing (`src/ncm.rs`, Record 19 / Record 20)** — zero LZ77, zero static weight tables, 100% SHA-256 bit-exact across AVX2 / ARM NEON / WASM SIMD128 / scalar (`GCNC_SCALAR=1`).
+- **1-click automatic mode**: `native-neuro <game1> [game2 ...]` (or default mode in Windows Launcher & Android APK) automatically detects and bijectively unpacks embedded `Yaz0`, `LZ11`/`CPRS`, `LZ10`, `zlib`/`DEFLATE`, GameCube `LFG`, and `THP` MJPEG streams, globally deduplicates them, and re-compresses everything with **100% pure-integer Neural Context Mixing (`src/ncm.rs`, Record 19 / Record 20)** — zero LZ77, zero static weight tables, 100% SHA-256 bit-exact across AVX2 / ARM NEON / WASM SIMD128 / scalar (`GCNC_SCALAR=1`).
 - **Belady exact eviction + disk-offset-sorted restore** (`src/collection.rs`, `src/reader.rs`): eliminates cache thrashing and random disk seeks on large multi-game archives while keeping `100%` backward compatibility with `GCA1..GCA9`, `GC10`, `GC11`, `GCI9`, `GCNC v8/v9`, and `GCR1`.
 
 ## Cross-platform & core improvements in 0.15
@@ -45,7 +47,7 @@ iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
 - **Zero per-record allocations & parallel GCR1**: per-worker reusable `mix::Workspace` buffers (with dirty-row resets for pilots), zero-allocation in-place stride scoring, lazy-matching `lz_hybrid` + `TRANSFORM_PPC_LZ`, $O(1)$ configurable LRU cache with clean thread shutdown in `Reader`, and parallel per-sector SHA-256 + per-row GF(256) parity in `GCR1`.
 - **Extended C ABI (`include/gcnc.h`) & CLI JSON**: adds `gcnc_version`, `gcnc_last_error`,
   `gcnc_open_with_cache`, `gcnc_open_utf16`, `gcnc_open_fd`, `gcnc_game_count`, `gcnc_game_name`,
-  `gcnc_verify`, plus `gcnc list --json <archive>` and static library (`staticlib`) output.
+  `gcnc_verify`, plus `native-neuro list --json <archive>` and static library (`staticlib`) output.
 - **Android 15/16 16 KiB compliance & JNI**: `-Wl,-z,max-page-size=16384` + `zipalign -P 16` +
   `extractNativeLibs="false"`, reusable JNI read scratch buffer, `lastError` / `metaSize` / `listJson`
   / `verify` / `transformNamed`, and cross-OS builder `tools/build_android.py`.
@@ -91,9 +93,9 @@ Generate the separate recovery file while the archive is healthy. Keep it
 on another device. Repair always writes to a new path.
 
 ```powershell
-./gcnc protect game.gcnc game.gcr
-./gcnc repair damaged.gcnc game.gcr recovered.gcnc
-./gcnc verify recovered.gcnc TRUSTED_ORIGINAL_ARCHIVE_SHA256
+./native-neuro protect game.gcnc game.gcr
+./native-neuro repair damaged.gcnc game.gcr recovered.gcnc
+./native-neuro verify recovered.gcnc TRUSTED_ORIGINAL_ARCHIVE_SHA256
 ```
 
 GCR1 covers the entire archive including its directory. Each 16 MiB tile
@@ -116,7 +118,7 @@ reads back the temporary output before publication. Verify all images without
 writing restored copies using the following command.
 
 ```powershell
-./gcnc verify game.gcnc [expected_archive_sha256]
+./native-neuro verify game.gcnc [expected_archive_sha256]
 ```
 
 The optional argument is the actual 64-digit hash. Each image digest is printed
@@ -126,9 +128,9 @@ Versions before 0.14 cannot decode GCA3. Keep a working reader with backups.
 ## New profiles and interfaces
 
 ```powershell
-./gcnc auto game.iso game.gcnc 8
-./gcnc compact game.3ds small.gcnc 4
-./gcnc latency game.gcnc
+./native-neuro auto game.iso game.gcnc 8
+./native-neuro compact game.3ds small.gcnc 4
+./native-neuro latency game.gcnc
 ```
 
 Auto evaluates a byte prediction gate, sparse adaptive models and an integer
@@ -173,11 +175,11 @@ the library command writes GCA2 (or GCA3 since 0.14) and the hybrid command stil
 ## Indexed archives and shared collections
 
 ```powershell
-./gcnc hybrid game.iso game.gcnc 14
-./gcnc library collection.gcnc 14 game.iso another.3ds
-./gcnc list collection.gcnc
-./gcnc extract collection.gcnc restored.3ds 1 14
-./gcnc read collection.gcnc slice.bin 1048576 65536 14 1
+./native-neuro hybrid game.iso game.gcnc 14
+./native-neuro library collection.gcnc 14 game.iso another.3ds
+./native-neuro list collection.gcnc
+./native-neuro extract collection.gcnc restored.3ds 1 14
+./native-neuro read collection.gcnc slice.bin 1048576 65536 14 1
 ```
 
 GCA1 uses the disc file table or readable 3DS ExeFS and RomFS metadata to partition
@@ -197,9 +199,9 @@ except for the directory length, which is u64. The reader limits directories to 
 From the repo root, after building, use Python 3.11+ on Windows to reproduce measurements.
 
 ```powershell
-python tools/compare.py target/release/gcnc.exe hybrid game.iso another.3ds
-python tools/compare.py target/release/gcnc.exe library game.iso another.3ds
-python tools/compare.py target/release/gcnc.exe play game.iso another.3ds
+python tools/compare.py target/release/native-neuro.exe hybrid game.iso another.3ds
+python tools/compare.py target/release/native-neuro.exe library game.iso another.3ds
+python tools/compare.py target/release/native-neuro.exe play game.iso another.3ds
 ```
 
 The test uses temporary files, verifies each full SHA-256, then checks fifteen 64 KiB reads.
@@ -212,12 +214,12 @@ Only pass images of at least 64 KiB. No game files or GPU traces are distributed
 cargo build --release --locked
 cargo test --release --locked
 cd target/release
-./gcnc compress game.iso dense.gcnc 256 14
-./gcnc play game.3ds indexed.gcnc 32 14
-./gcnc read indexed.gcnc segment.bin 1048576 65536 14
-./gcnc decompress dense.gcnc restored.iso 14
-./gcnc bench game.iso 256 14
-./gcnc inspect game.iso
+./native-neuro compress game.iso dense.gcnc 256 14
+./native-neuro play game.3ds indexed.gcnc 32 14
+./native-neuro read indexed.gcnc segment.bin 1048576 65536 14
+./native-neuro decompress dense.gcnc restored.iso 14
+./native-neuro bench game.iso 256 14
+./native-neuro inspect game.iso
 ```
 
 Both modes accept either platform. Supply a new destination. The input is never removed.

@@ -15,7 +15,7 @@ class GCNC : Form {
     string dir=AppDomain.CurrentDomain.BaseDirectory;
     string arch=Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432")??Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE");
     string sub=arch=="ARM64"?"arm64":Environment.Is64BitOperatingSystem?"x64":"x86";
-    string path=Path.Combine(dir,sub,"gcnc.exe");return File.Exists(path)?path:Path.Combine(dir,"gcnc.exe");
+    string path=Path.Combine(dir,sub,"native-neuro.exe");return File.Exists(path)?path:Path.Combine(dir,"native-neuro.exe");
  }
  readonly string cli=Engine();
  readonly string cache=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"GCNC","Active");
@@ -128,12 +128,12 @@ class GCNC : Form {
     });
  }
  public GCNC(){
-    Text="GCNC 0.24   •   Compression 100% Neuronale";Font=new Font("Segoe UI",10);MinimumSize=new Size(780,530);Size=new Size(930,595);StartPosition=FormStartPosition.CenterScreen;
+    Text="Native Neuro 0.26   •   Compression 100% Neuronale";Font=new Font("Segoe UI",10);MinimumSize=new Size(780,530);Size=new Size(930,595);StartPosition=FormStartPosition.CenterScreen;
     BackColor=Color.FromArgb(241,246,247);ForeColor=Color.FromArgb(22,51,70);
     var root=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(22),ColumnCount=1,RowCount=7};Controls.Add(root);
     foreach(float h in new float[]{52,44,52,152,34})root.RowStyles.Add(new RowStyle(SizeType.Absolute,h));
     root.RowStyles.Add(new RowStyle(SizeType.Percent,100));root.RowStyles.Add(new RowStyle(SizeType.Absolute,48));
-    root.Controls.Add(new Label{Text="GCNC    /    Bibliothèque de jeux",AutoSize=true,Font=new Font("Segoe UI",18,FontStyle.Bold)});
+    root.Controls.Add(new Label{Text="Native Neuro    /    Bibliothèque de jeux",AutoSize=true,Font=new Font("Segoe UI",18,FontStyle.Bold)});
     path.Dock=DockStyle.Fill;path.AllowDrop=true;path.DragEnter+=(s,e)=>{if(e.Data.GetDataPresent(DataFormats.FileDrop))e.Effect=DragDropEffects.Copy;};
     path.DragDrop+=(s,e)=>path.Text=((string[])e.Data.GetData(DataFormats.FileDrop))[0];root.Controls.Add(path);
     var opts=new FlowLayoutPanel{Dock=DockStyle.Fill};root.Controls.Add(opts);

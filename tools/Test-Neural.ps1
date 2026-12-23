@@ -1,6 +1,6 @@
 param([ValidateSet("x86","x64")][string]$Architecture="x86")
 $ErrorActionPreference='Stop'
-$reader=Join-Path $PSScriptRoot "$Architecture/gcnc.exe"
+$reader=Join-Path $PSScriptRoot "$Architecture/native-neuro.exe"
 $fixture=Join-Path $PSScriptRoot 'reference.gcnc'
 $archiveHash='ab5161b8d9cf961662595ccaa7a6abc8f1e4257e4e7b137c6e4460fa9b8d34ce'
 $dataHash='566ca73d446cc0c52115e2a84240634672f2f3d47ace8bb4c804d9b886440696'

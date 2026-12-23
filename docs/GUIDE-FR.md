@@ -35,17 +35,17 @@ Pour la ligne de commande, ouvrez le sous-dossier x64, x86 ou arm64 qui correspo
 
 ```powershell
 (Get-FileHash -LiteralPath ".\jeu.iso" -Algorithm SHA256).Hash
-.\gcnc.exe auto ".\jeu.iso" ".\jeu.gcnc"
+.\native-neuro.exe auto ".\jeu.iso" ".\jeu.gcnc"
 (Get-FileHash -LiteralPath ".\jeu.gcnc" -Algorithm SHA256).Hash
-.\gcnc.exe verify ".\jeu.gcnc"
-.\gcnc.exe decompress ".\jeu.gcnc" ".\restaure.iso"
+.\native-neuro.exe verify ".\jeu.gcnc"
+.\native-neuro.exe decompress ".\jeu.gcnc" ".\restaure.iso"
 (Get-FileHash -LiteralPath ".\restaure.iso" -Algorithm SHA256).Hash
 ```
 
 Pour exiger l’empreinte du premier PC sur le deuxième, remplacez les 64 caractères de l’exemple par la valeur de l’archive.
 
 ```powershell
-.\gcnc.exe verify ".\jeu.gcnc" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+.\native-neuro.exe verify ".\jeu.gcnc" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
 ## Les modes
@@ -53,7 +53,7 @@ Pour exiger l’empreinte du premier PC sur le deuxième, remplacez les 64 carac
 | Mode | Fonction |
 |---|---|
 | ncm | Mode par défaut, 100 % neuronal (GC14, lecteur 0.26 ou plus récent). Accepte aussi un jeu dans un .zip ou un disque GameCube .gcz ou .rvz : l’archive garde le jeu, pas son enveloppe. |
-| folder | Tout un dossier : `gcnc folder <jeux> <archives> [threads]`. Regroupe les jeux proches, reprend après une interruption, ne modifie pas la source. |
+| folder | Tout un dossier : `native-neuro folder <jeux> <archives> [threads]`. Regroupe les jeux proches, reprend après une interruption, ne modifie pas la source. |
 | auto | Sélection par bloc entre réseau logistique à entrées éparses, prédiction d’octets, modèle contextuel dense et stockage brut. Fenêtre de 8 Mio si le fichier dépasse 1 536 Mio ou si le programme est 32 bits. |
 | compact | Même décodeur, fenêtres de 8 Mio. Choix conseillé sur PC à faible mémoire et utilisé pour la création sur Android. La segmentation peut limiter la reconnaissance des vidéos. |
 | library | Bibliothèque autonome. Partage de blocs entre jeux, découpage selon le contenu et index par jeu. |
@@ -65,11 +65,11 @@ Les archives GCA2 exigent le lecteur 0.11 ou plus récent. Les formats précéde
 ## Bibliothèque et lancement Windows
 
 ```powershell
-.\gcnc.exe library "collection.gcnc" 8 "jeu.iso" "autre.3ds"
-.\gcnc.exe list "collection.gcnc"
-.\gcnc.exe extract "collection.gcnc" "autre-restaure.3ds" 1
-.\gcnc.exe read "collection.gcnc" "extrait.bin" 1048576 65536 8 1
-.\gcnc.exe latency "collection.gcnc" 1
+.\native-neuro.exe library "collection.gcnc" 8 "jeu.iso" "autre.3ds"
+.\native-neuro.exe list "collection.gcnc"
+.\native-neuro.exe extract "collection.gcnc" "autre-restaure.3ds" 1
+.\native-neuro.exe read "collection.gcnc" "extrait.bin" 1048576 65536 8 1
+.\native-neuro.exe latency "collection.gcnc" 1
 ```
 
 La numérotation commence à zéro. Transférez toute la bibliothèque. Les noms de base sont conservés sans leurs dossiers.

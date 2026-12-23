@@ -23,11 +23,11 @@ with tempfile.TemporaryDirectory() as tmp:
 setlocal
 cd /d "%~dp0"
 echo Test GCNC normal
-gcnc.exe verify test.gcnc {checksum} | findstr /C:"{raw}" >nul
+native-neuro.exe verify test.gcnc {checksum} | findstr /C:"{raw}" >nul
 if errorlevel 1 goto failed
 set GCNC_SCALAR=1
 echo Test sans AVX2
-gcnc.exe verify test.gcnc {checksum} | findstr /C:"{raw}" >nul
+native-neuro.exe verify test.gcnc {checksum} | findstr /C:"{raw}" >nul
 if errorlevel 1 goto failed
 echo Test reussi. Le fichier temoin est identique.
 if /i not "%~1"=="quiet" pause

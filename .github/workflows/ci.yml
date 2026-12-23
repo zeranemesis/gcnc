@@ -1,4 +1,4 @@
-name: GCNC Cross-Platform CI
+name: Native Neuro Cross-Platform CI
 
 on:
   push:
@@ -17,17 +17,17 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             extra_targets: "i686-pc-windows-msvc aarch64-pc-windows-msvc"
-            bin: target/x86_64-pc-windows-msvc/release/gcnc.exe
+            bin: target/x86_64-pc-windows-msvc/release/native-neuro.exe
           - name: Linux x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             extra_targets: ""
-            bin: target/x86_64-unknown-linux-gnu/release/gcnc
+            bin: target/x86_64-unknown-linux-gnu/release/native-neuro
           - name: macOS Apple Silicon + iOS staticlib
             os: macos-latest
             target: aarch64-apple-darwin
             extra_targets: "x86_64-apple-darwin aarch64-apple-ios"
-            bin: target/aarch64-apple-darwin/release/gcnc
+            bin: target/aarch64-apple-darwin/release/native-neuro
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

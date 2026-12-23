@@ -1,4 +1,7 @@
-# GCNC 0.26.0 — Notes de version
+# Native Neuro 0.26.0 — Notes de version
+
+**GCNC s'appelle maintenant Native Neuro.** Le programme devient `native-neuro.exe`. Les archives gardent l'extension `.gcnc`, et les
+fonctions de la bibliothèque C gardent leur nom `gcnc_…`. Les anciennes archives restent lisibles.
 
 **Compresseur neuronal sans perte (`GC14` / NCM v5 révisé)**
 

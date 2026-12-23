@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform end-to-end test suite for GCNC CLI and C ABI (Windows/Linux/macOS)."""
+"""Cross-platform end-to-end test suite for the Native Neuro CLI and C ABI (Windows/Linux/macOS)."""
 from __future__ import annotations
 
 import ctypes as ct
@@ -72,7 +72,7 @@ def find_shared_lib(exe: Path) -> Path:
 
 def main() -> None:
     if len(sys.argv) < 2:
-        raise SystemExit("Usage: python tools/c_api_test.py <path/to/gcnc[.exe]>")
+        raise SystemExit("Usage: python tools/c_api_test.py <path/to/native-neuro[.exe]>")
     exe = Path(sys.argv[1]).resolve()
     lib_path = find_shared_lib(exe)
     print(f"[c_api_test] CLI: {exe}")

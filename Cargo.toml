@@ -1,10 +1,14 @@
 [package]
-name = "gcnc"
+name = "native-neuro"
 version = "0.26.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/zeranemesis/gcnc"
-description = "Deterministic from-scratch pure-integer neural file compressor for GameCube, 3DS, CIA and NDS images"
+description = "Native Neuro: deterministic pure-integer neural compressor for GameCube, Nintendo 64, DS and 3DS game images"
+
+[[bin]]
+name = "native-neuro"
+path = "src/main.rs"
 
 [lib]
 name = "gcnc_core"

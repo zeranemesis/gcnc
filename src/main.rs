@@ -11,30 +11,30 @@ use gcnc_core::format::{
 
 fn print_usage() {
     eprintln!(
-        "gcnc v{} - Deterministic pure-integer neural compressor (PC / Android / GC / 3DS / CIA / NDS)",
+        "Native Neuro v{} - Deterministic pure-integer neural compressor (PC / Android / GC / 3DS / CIA / NDS)",
         env!("CARGO_PKG_VERSION")
     );
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  gcnc <game1> [game2 ...]                               (1-click automatic 100% pure-neural GC14 -> <game1>.gcnc)");
-    eprintln!("  gcnc auto|compact|hybrid|cuda <input> <output.gcnc> [threads]");
-    eprintln!("  gcnc ncm <output.gcnc> <threads> <game1> [game2 ...]   (100% pure-integer NCM + automatic Yaz0/LZ11/LZ10/zlib/LFG extraction)");
-    eprintln!("  gcnc best|smart|portable|neural|expert|archive|vision|motion|motion2|motion3|assets|shared <output.gcnc> <threads> <game1> [game2 ...]");
-    eprintln!("  gcnc library <output.gcnc> <threads> <game1> <game2> ...");
-    eprintln!("  gcnc list [--json] <library.gcnc>");
-    eprintln!("  gcnc extract <library.gcnc> <output> <game_id> [threads]");
-    eprintln!("  gcnc compress|play <input> <output.gcnc> [chunk_kb] [threads] [frame_MiB]");
-    eprintln!("  gcnc decompress <input.gcnc> <output> [threads]");
-    eprintln!("  gcnc read <input.gcnc> <output> <offset> <length> [threads] [game_id]");
-    eprintln!("  gcnc folder <games folder> <archives folder> [threads]  (groups similar games, resumable)");
-    eprintln!("  gcnc groups <game1> <game2> ...");
-    eprintln!("  gcnc protect-strong <archive> <output.gcr>");
-    eprintln!("  gcnc protect <archive> <output.gcr>");
-    eprintln!("  gcnc repair <archive> <input.gcr> <new.gcnc>");
-    eprintln!("  gcnc verify <archive> [expected_archive_sha256]");
-    eprintln!("  gcnc latency <input.gcnc> [game_id]");
-    eprintln!("  gcnc bench <input> [chunk_kb] [threads]");
-    eprintln!("  gcnc inspect <disc.iso>");
+    eprintln!("  native-neuro <game1> [game2 ...]                               (1-click automatic 100% pure-neural GC14 -> <game1>.gcnc)");
+    eprintln!("  native-neuro auto|compact|hybrid|cuda <input> <output.gcnc> [threads]");
+    eprintln!("  native-neuro ncm <output.gcnc> <threads> <game1> [game2 ...]   (100% pure-integer NCM + automatic Yaz0/LZ11/LZ10/zlib/LFG extraction)");
+    eprintln!("  native-neuro best|smart|portable|neural|expert|archive|vision|motion|motion2|motion3|assets|shared <output.gcnc> <threads> <game1> [game2 ...]");
+    eprintln!("  native-neuro library <output.gcnc> <threads> <game1> <game2> ...");
+    eprintln!("  native-neuro list [--json] <library.gcnc>");
+    eprintln!("  native-neuro extract <library.gcnc> <output> <game_id> [threads]");
+    eprintln!("  native-neuro compress|play <input> <output.gcnc> [chunk_kb] [threads] [frame_MiB]");
+    eprintln!("  native-neuro decompress <input.gcnc> <output> [threads]");
+    eprintln!("  native-neuro read <input.gcnc> <output> <offset> <length> [threads] [game_id]");
+    eprintln!("  native-neuro folder <games folder> <archives folder> [threads]  (groups similar games, resumable)");
+    eprintln!("  native-neuro groups <game1> <game2> ...");
+    eprintln!("  native-neuro protect-strong <archive> <output.gcr>");
+    eprintln!("  native-neuro protect <archive> <output.gcr>");
+    eprintln!("  native-neuro repair <archive> <input.gcr> <new.gcnc>");
+    eprintln!("  native-neuro verify <archive> [expected_archive_sha256]");
+    eprintln!("  native-neuro latency <input.gcnc> [game_id]");
+    eprintln!("  native-neuro bench <input> [chunk_kb] [threads]");
+    eprintln!("  native-neuro inspect <disc.iso>");
 }
 
 fn print_stage_stats(st: &CompressStats) {
@@ -95,7 +95,7 @@ fn main() {
         print_usage();
         process::exit(1);
     }
-    // 1-click / drag-and-drop automatic mode: `gcnc <game1> [game2 ...]` -> `<game1>.gcnc` in 100% pure-neural GC14!
+    // 1-click / drag-and-drop automatic mode: `native-neuro <game1> [game2 ...]` -> `<game1>.gcnc` in 100% pure-neural GC14!
     let known_cmd = matches!(
         args[1].as_str(),
         "auto"
