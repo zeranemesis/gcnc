@@ -21,6 +21,7 @@ mod gc_yaz0;
 mod gpu;
 pub mod grouping;
 pub mod integrity;
+mod kinds;
 mod lz10;
 mod lz11;
 mod lz_hybrid;

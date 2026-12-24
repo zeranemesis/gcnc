@@ -15,6 +15,11 @@ struct Shape {
     raw: usize,
 }
 
+/// Whether `x` ends like a packed program.
+pub fn is_packed(x: &[u8]) -> bool {
+    shape(x).is_some()
+}
+
 fn shape(x: &[u8]) -> Option<Shape> {
     let n = x.len();
     let foot = x.get(n.checked_sub(8)?..)?;
@@ -111,6 +116,43 @@ pub fn programs(x: &[u8]) -> Vec<(usize, usize)> {
             }
         }
     }
+    disjoint(out)
+}
+
+/// Packed files in the `BG4` archives of an image (AlphaDream, on 3DS), sorted and disjoint.
+pub fn archives(x: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    // The archive is aligned in the image.
+    for at in (0..x.len()).step_by(4) {
+        if x[at..].starts_with(b"BG4\0") {
+            out.extend(files(&x[at..]).into_iter().map(|(s, e)| (at + s, at + e)));
+        }
+    }
+    disjoint(out)
+}
+
+/// Packed files of the archive at the start of `x`.
+///
+/// After `BG4\0` come the version, the number of files and the size of the directory. A file has its place, with the
+/// high bit set when it is packed, its size, the hash of its name and the place of its name.
+fn files(x: &[u8]) -> Vec<(usize, usize)> {
+    let Some((head, table)) = x.split_at_checked(16) else { return vec![] };
+    let count = usize::from(u16::from_le_bytes([head[6], head[7]]));
+    let first = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+    if first < 16 + count * 14 {
+        return vec![];
+    }
+    let file = |e: &[u8]| {
+        let word = |at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap()) as usize;
+        let (start, n) = (word(0) & 0x7FFF_FFFF, word(4));
+        let end = start.checked_add(n)?;
+        let packed = word(0) >> 31 != 0 && start >= first && x.get(start..end).and_then(shape).is_some();
+        packed.then_some((start, end))
+    };
+    table.chunks_exact(14).take(count).filter_map(file).collect()
+}
+
+fn disjoint(mut out: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out.sort_unstable();
     let mut end = 0;
     out.retain(|&(s, e)| {
@@ -127,6 +169,25 @@ pub fn programs(x: &[u8]) -> Vec<(usize, usize)> {
 mod tests {
     use super::*;
 
+    /// What the `BG4` archives of a file hold, or a packed program: `GCNC_BG4=<file> cargo test survey_bg4 -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn survey_bg4() {
+        let x = std::fs::read(std::env::var("GCNC_BG4").unwrap()).unwrap();
+        let mut list = archives(&x);
+        if is_packed(&x) {
+            list = vec![(0, x.len())];
+        }
+        let done = crate::format::parallel_map_with_state(list.len(), 4, SlideMatcher::new, |m, i| {
+            let y = &x[list[i].0..list[i].1];
+            let (raw, patch) = unpack(m, y)?;
+            assert!(patch.len() * 2 >= y.len() || rebuild(m, &raw, &patch).unwrap() == y);
+            Some((y.len(), raw.len(), patch.len()))
+        });
+        let sum = |f: fn(&(usize, usize, usize)) -> usize| done.iter().flatten().map(f).sum::<usize>();
+        println!("{} files, {} unpacked: {} -> {}, patches {}", list.len(), done.iter().flatten().count(), sum(|d| d.0), sum(|d| d.1), sum(|d| d.2));
+    }
+
     #[test]
     fn programs_roundtrip_and_bad_patches_fail() {
         let mut m = SlideMatcher::new();
@@ -138,7 +199,7 @@ mod tests {
             })
             .collect();
         for prefix in [0u32, 0x4000] {
-            for (style, padding) in [(16u8, 0u8), (17, 1), (20, 2), (21, 3)] {
+            for (style, padding) in [(16u8, 0u8), (17, 1), (20, 2), (21, 3), (22, 0), (23, 1), (24, 0)] {
                 let mut patch = prefix.to_le_bytes().to_vec();
                 patch.push(padding);
                 patch.extend(vec![0xFF; padding.into()]);
@@ -171,5 +232,32 @@ mod tests {
             }
         }
         assert!(unpack(&mut m, &raw).is_none());
+    }
+
+    #[test]
+    fn archives_give_their_packed_files() {
+        let mut m = SlideMatcher::new();
+        let raw: Vec<u8> = (0..9_000u32).flat_map(|i| [(i >> 5) as u8, (i * i >> 9) as u8 & 7, 0]).collect();
+        let y = rebuild(&mut m, &raw, &[0, 0, 0, 0, 0, 24]).unwrap();
+        let mut x = vec![7u8; 100];
+        let at = x.len();
+        let first = 16 + 3 * 14 + 6;
+        x.extend(b"BG4\0\x04\x01\x03\0");
+        x.extend((first as u32).to_le_bytes());
+        x.extend([0; 4]);
+        // A plain file, a packed one and an empty entry.
+        for (start, n) in [(first, 32), (first + 32 | 1 << 31, y.len()), (1 << 31, 0)] {
+            x.extend((start as u32).to_le_bytes());
+            x.extend((n as u32).to_le_bytes());
+            x.extend([0; 6]);
+        }
+        x.extend([1; 6 + 32]);
+        let start = x.len();
+        assert_eq!(start, at + first + 32);
+        x.extend(&y);
+        assert_eq!(archives(&x), [(start, x.len())]);
+        for n in at..x.len() {
+            assert!(archives(&x[..n]).is_empty());
+        }
     }
 }

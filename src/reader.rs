@@ -10,7 +10,7 @@ use std::{
     ffi::{c_char, CStr},
     fs::File,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -76,27 +76,89 @@ fn read_raw_record(f: &mut File, idx: &Index, j: usize) -> R<Vec<u8>> {
     Ok(data)
 }
 
-fn block(f: &mut File, idx: &Index, j: usize, ws: &mut mix::Workspace, shared: &mut LruCache) -> R<Vec<u8>> {
+fn block(f: &mut File, idx: &Index, j: usize, ws: &mut mix::Workspace, shared: &Shared) -> R<Vec<u8>> {
     cached_block(f, idx, j, ws, None, shared)
 }
-/// Memory for blocks that several records refer to.
-const SHARED_BYTES: usize = 8 << 20;
-/// Make sure that a block that others refer to is in `shared`.
-fn load_shared(f: &mut File, idx: &Index, id: usize, ws: &mut mix::Workspace, shared: &mut LruCache) -> R<()> {
-    if shared.touch_and_get(id).is_some() {
-        return Ok(());
+/// Blocks that several records refer to, for all the threads of a reader.
+///
+/// Files next to each other may have their data in many blocks, all of the same stretch of 64 MiB.
+#[derive(Default)]
+struct Shared(Mutex<Blocks>);
+#[derive(Default)]
+struct Blocks {
+    /// Each with the time of its last use.
+    list: HashMap<usize, (Arc<Vec<u8>>, u64)>,
+    clock: u64,
+}
+const SHARED_BYTES: usize =
+    if cfg!(target_os = "android") || cfg!(target_pointer_width = "32") { 72 << 20 } else { 96 << 20 };
+
+impl Shared {
+    fn get(&self, id: usize) -> Option<Arc<Vec<u8>>> {
+        let mut all = self.0.lock().unwrap();
+        all.clock += 1;
+        let now = all.clock;
+        all.list.get_mut(&id).map(|e| {
+            e.1 = now;
+            e.0.clone()
+        })
     }
-    let r = &idx.records[id];
-    let packed = read_raw_record(f, idx, id)?;
-    if matches!(packed.first(), Some(9 | 12 | 15 | 16 | 20 | 22 | 23 | 24)) {
-        return Err("nested reference not allowed".into());
+    fn insert(&self, id: usize, raw: Arc<Vec<u8>>) {
+        let mut all = self.0.lock().unwrap();
+        all.clock += 1;
+        let now = all.clock;
+        let blocks = &mut all.list;
+        blocks.insert(id, (raw, now));
+        let mut used: usize = blocks.values().map(|e| e.0.len()).sum();
+        while used > SHARED_BYTES && blocks.len() > 1 {
+            let oldest = *blocks.iter().min_by_key(|e| e.1 .1).unwrap().0;
+            used -= blocks.remove(&oldest).unwrap().0.len();
+        }
     }
-    let raw = mix::decode(ws, &packed, r.n)?;
-    if Sha256::digest(&raw)[..] != r.raw {
-        return Err("shared block checksum".into());
+    /// The blocks `ids`, each decoded once, several at a time.
+    fn load(&self, f: &mut File, idx: &Index, ids: &[usize], ws: &mut mix::Workspace) -> R<HashMap<usize, Arc<Vec<u8>>>> {
+        let mut out = HashMap::new();
+        let mut missing = Vec::new();
+        for &id in ids {
+            if out.contains_key(&id) || missing.iter().any(|(j, _)| *j == id) {
+                continue;
+            }
+            if let Some(raw) = self.get(id) {
+                out.insert(id, raw);
+                continue;
+            }
+            let packed = read_raw_record(f, idx, id)?;
+            if matches!(packed.first(), Some(9 | 12 | 15 | 16 | 20 | 22 | 23 | 24)) {
+                return Err("nested reference not allowed".into());
+            }
+            missing.push((id, packed));
+        }
+        let decode = |ws: &mut mix::Workspace, k: usize| -> R<Arc<Vec<u8>>> {
+            let (id, packed): &(usize, Vec<u8>) = &missing[k];
+            let r = &idx.records[*id];
+            let raw = mix::decode(ws, packed, r.n)?;
+            if Sha256::digest(&raw)[..] != r.raw {
+                return Err("shared block checksum".into());
+            }
+            Ok(Arc::new(raw))
+        };
+        let decoded = if missing.len() == 1 {
+            vec![decode(ws, 0)]
+        } else {
+            crate::format::parallel_map_with_state(
+                missing.len(),
+                crate::default_threads(),
+                mix::Workspace::default,
+                &decode,
+            )
+        };
+        for ((id, _), raw) in missing.iter().zip(decoded) {
+            let raw = raw?;
+            self.insert(*id, raw.clone());
+            out.insert(*id, raw);
+        }
+        Ok(out)
     }
-    shared.insert(id, raw);
-    Ok(())
 }
 fn cached_block(
     f: &mut File,
@@ -104,7 +166,7 @@ fn cached_block(
     j: usize,
     ws: &mut mix::Workspace,
     cache: Option<&LruCache>,
-    shared: &mut LruCache,
+    shared: &Shared,
 ) -> R<Vec<u8>> {
     let r = &idx.records[j];
     let data = read_raw_record(f, idx, j)?;
@@ -117,8 +179,8 @@ fn cached_block(
         if let Some(raw) = cache.and_then(|c| c.get_slice(rid)) {
             mix::decode_ncm_base(ws, &data, raw, r.n)?
         } else {
-            load_shared(f, idx, rid, ws, shared)?;
-            mix::decode_ncm_base(ws, &data, shared.get_slice(rid).ok_or("missing base")?, r.n)?
+            let base = shared.load(f, idx, &[rid], ws)?;
+            mix::decode_ncm_base(ws, &data, &base[&rid], r.n)?
         }
     } else if matches!(data.first(), Some(15 | 16)) {
         let rid = crate::neural::reference(&data, j)?;
@@ -153,17 +215,16 @@ fn cached_block(
         crate::neural::restore_patch(&data, &raw, r.n)?
     } else if matches!(data.first(), Some(9 | 24)) {
         let rec = mix::parse_recipe(&data)?;
+        if rec.parts.iter().any(|p| p.id >= j) {
+            return Err("invalid recipe reference".into());
+        }
+        let ready = |id: usize| cache.and_then(|c| c.get_slice(id));
+        let ids: Vec<usize> = rec.parts.iter().map(|p| p.id).filter(|&id| ready(id).is_none()).collect();
+        let blocks = shared.load(f, idx, &ids, ws)?;
         let mut raw = Vec::with_capacity(rec.raw_len);
         for part in &rec.parts {
-            if part.id >= j {
-                return Err("invalid recipe reference".into());
-            }
-            if let Some(block) = cache.and_then(|c| c.get_slice(part.id)) {
-                rec.append(&mut raw, part, block)?;
-            } else {
-                load_shared(f, idx, part.id, ws, shared)?;
-                rec.append(&mut raw, part, shared.get_slice(part.id).ok_or("missing block")?)?;
-            }
+            let block = ready(part.id).or_else(|| blocks.get(&part.id).map(|b| &b[..])).ok_or("missing block")?;
+            rec.append(&mut raw, part, block)?;
         }
         mix::finish_recipe(ws, &rec, &raw, r.n)?
     } else {
@@ -273,7 +334,7 @@ impl Drop for Worker {
     }
 }
 #[cfg(any(windows, unix))]
-fn workers(file: &File, index: &Arc<Index>) -> Vec<Worker> {
+fn workers(file: &File, index: &Arc<Index>, shared: &Arc<Shared>) -> Vec<Worker> {
     let mut pool = Vec::new();
     if &index.magic != b"GC14"
         && &index.magic != b"GC12"
@@ -288,15 +349,14 @@ fn workers(file: &File, index: &Arc<Index>) -> Vec<Worker> {
     let count = crate::default_threads().saturating_sub(1).min(2);
     for _ in 0..count {
         let Ok(mut f) = file.try_clone() else { break };
-        let ix = index.clone();
+        let (ix, shared) = (index.clone(), shared.clone());
         let (tx, rx) = mpsc::sync_channel::<Demand>(1);
         let Ok(handle) = std::thread::Builder::new()
             .name("gcnc-read".into())
             .spawn(move || {
                 let mut ws = mix::Workspace::default();
-                let mut shared = LruCache::new(SHARED_BYTES);
                 while let Ok((id, reply)) = rx.recv() {
-                    let _ = reply.send(block(&mut f, &ix, id, &mut ws, &mut shared));
+                    let _ = reply.send(block(&mut f, &ix, id, &mut ws, &shared));
                 }
             })
         else {
@@ -318,7 +378,7 @@ pub struct Reader {
     starts: Vec<u64>,
     ws: mix::Workspace,
     lru: LruCache,
-    shared: LruCache,
+    shared: Arc<Shared>,
     last: u64,
     streak: usize,
     #[cfg(not(target_arch = "wasm32"))]
@@ -368,19 +428,19 @@ impl Reader {
         for &j in list {
             starts.push(starts.last().unwrap() + ix.records[j].n as u64);
         }
+        let shared = Arc::new(Shared::default());
         #[cfg(not(target_arch = "wasm32"))]
         let (ask, ready, prefetch) = {
             let (ask, inbox) = mpsc::sync_channel::<usize>(1);
             let (send, ready) = mpsc::sync_channel(1);
             let mut background = f.try_clone().map_err(|e| e.to_string())?;
-            let copy = ix.clone();
+            let (copy, shared) = (ix.clone(), shared.clone());
             let handle = std::thread::Builder::new()
                 .name("gcnc-prefetch".into())
                 .spawn(move || {
                     let mut ws = mix::Workspace::default();
-                    let mut shared = LruCache::new(SHARED_BYTES);
                     while let Ok(j) = inbox.recv() {
-                        if let Ok(v) = block(&mut background, &copy, j, &mut ws, &mut shared) {
+                        if let Ok(v) = block(&mut background, &copy, j, &mut ws, &shared) {
                             if send.send((j, v)).is_err() {
                                 break;
                             }
@@ -392,14 +452,14 @@ impl Reader {
         };
         Ok(Self {
             #[cfg(any(windows, unix))]
-            workers: workers(&f, &ix),
+            workers: workers(&f, &ix, &shared),
             f,
             ix,
             id,
             starts,
             ws: mix::Workspace::default(),
             lru: LruCache::new(cache_bytes),
-            shared: LruCache::new(SHARED_BYTES),
+            shared,
             last: 0,
             streak: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -487,7 +547,7 @@ impl Reader {
                     Some(result) => result?,
                     None => {
                         let (ix, ws) = (&self.ix, &mut self.ws);
-                        cached_block(&mut self.f, ix, j, ws, Some(&self.lru), &mut self.shared)?
+                        cached_block(&mut self.f, ix, j, ws, Some(&self.lru), &self.shared)?
                     }
                 };
                 self.lru.insert(j, x);

@@ -160,7 +160,7 @@ impl FileMap {
             }
         }
     }
-    fn scan_ncch_file(&mut self, f: &mut File, base: u64, limit: u64, total: u64) {
+    fn scan_ncch_file(&mut self, f: &mut File, base: u64, limit: u64, total: u64, ncm_mode: bool) {
         if limit < 512 || base + 512 > total {
             return;
         }
@@ -181,7 +181,13 @@ impl FileMap {
                     let n = word_u64(rec, 12);
                     if n > 0 && at + n <= esz && rec[0] != 0 {
                         let name = String::from_utf8_lossy(&rec[..8]);
-                        self.add(base + eo + at, n, kind(name.trim_end_matches('\0')), total);
+                        let start = base + eo + at;
+                        let packed = ncm_mode
+                            && rec.starts_with(b".code\0")
+                            && n <= 16 << 20
+                            && read_at_buf(f, start, n as usize).is_some_and(|x| crate::blz::is_packed(&x));
+                        let container = if packed { Container::Blz } else { Container::None };
+                        self.add_container(start, n, kind(name.trim_end_matches('\0')), container, total);
                     }
                 }
             }
@@ -352,11 +358,11 @@ impl FileMap {
                         let a = word_u64(&hdr, p) * 512;
                         let len = word_u64(&hdr, p + 4) * 512;
                         if len > 0 && a < total {
-                            fm.scan_ncch_file(f, a, len.min(total - a), total);
+                            fm.scan_ncch_file(f, a, len.min(total - a), total, ncm_mode);
                         }
                     }
                 } else if hdr.get(256..260) == Some(b"NCCH") {
-                    fm.scan_ncch_file(f, 0, total, total);
+                    fm.scan_ncch_file(f, 0, total, total, ncm_mode);
                 } else if let Some((off, csz)) = cia_content_offset_u64(&hdr) {
                     if off + 512 <= total {
                         let limit = if csz > 0 {
@@ -364,7 +370,7 @@ impl FileMap {
                         } else {
                             total - off
                         };
-                        fm.scan_ncch_file(f, off, limit, total);
+                        fm.scan_ncch_file(f, off, limit, total, ncm_mode);
                     }
                 } else if let Ok(gh) = gc_disc::parse_header(&hdr) {
                     fm.is_gc = true;
@@ -497,6 +503,11 @@ impl Map {
             .map(|(s, e)| (s, e, Container::N64(crate::n64::Order::Disc)))
             .collect();
         self.overlay(segments);
+        // The files of an archive are known for sure: they replace what was guessed.
+        let packed = crate::blz::archives(x);
+        if !packed.is_empty() {
+            self.overlay(packed.into_iter().map(|(s, e)| (s, e, Container::Blz)).collect());
+        }
     }
     /// Cut sorted, disjoint `segments` out of the parts.
     fn overlay(&mut self, segments: Vec<(usize, usize, Container)>) {
@@ -602,6 +613,10 @@ impl Map {
                         n,
                         String::from_utf8_lossy(&rec[..8]).trim_end_matches('\0'),
                     );
+                    // The main program is packed in most games.
+                    if ncm_mode && rec.starts_with(b".code\0") && crate::blz::is_packed(&e[at..at + n]) {
+                        self.parts.last_mut().unwrap().container = Container::Blz;
+                    }
                     self.exe += 1;
                 }
             }
@@ -1044,6 +1059,34 @@ fn scans_both_ctr_sections_and_preserves_gaps() {
     assert_eq!(cursor, x.len());
     set(&mut x, 8192 + 32, u32::MAX);
     assert_eq!(Map::scan(&x).rom, 0);
+}
+
+#[test]
+fn packed_programs_of_the_3ds_are_found() {
+    use std::io::Write;
+    let raw: Vec<u8> = (0..40_000u32).map(|i| (i / 9 * 7) as u8 ^ (i % 4) as u8).collect();
+    let mut m = crate::mio0::SlideMatcher::new();
+    // No prefix, no padding, matches that never overlap.
+    let code = crate::blz::rebuild(&mut m, &raw, &[0, 0, 0, 0, 0, 23]).unwrap();
+    let mut x = vec![0u8; 1536];
+    x[256..260].copy_from_slice(b"NCCH");
+    x[416] = 2;
+    x[1024..1029].copy_from_slice(b".code");
+    x[1036..1040].copy_from_slice(&(code.len() as u32).to_le_bytes());
+    x.extend(&code);
+    x.resize(x.len().next_multiple_of(512), 0);
+    let sectors = (x.len() / 512 - 2) as u32;
+    x[420..424].copy_from_slice(&sectors.to_le_bytes());
+    let found = |m: Map| {
+        let p = m.parts.iter().find(|p| p.start == 1536).unwrap();
+        (p.end - p.start == code.len()).then_some(p.container)
+    };
+    assert_eq!(found(Map::scan_layout_ncm(&x, false.into())), Some(Container::Blz));
+    assert!(found(Map::scan_layout(&x, false.into())) != Some(Container::Blz));
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(&x).unwrap();
+    let files = FileMap::scan_file_ncm(&mut f, x.len() as u64);
+    assert_eq!(found(Map::scan_window(&x, 0, &files, false)), Some(Container::Blz));
 }
 
 #[test]

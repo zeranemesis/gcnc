@@ -1359,13 +1359,13 @@ impl Index {
         let mut f = std::io::BufReader::with_capacity(256 * 1024, f);
         let small = cfg!(target_os = "android") || cfg!(target_pointer_width = "32");
         let pool = Scratch::default();
-        // Adaptive cache budget: 256 MiB for large desktop archives (>1000 records), 64 MiB default, 6 MiB mobile/32-bit.
+        // Room for the blocks of a stretch of unpacked data, which one batch after the other needs.
         let cache_cap = if small {
-            6 << 20
+            72 << 20
         } else if self.records.len() > 1000 {
             256 << 20
         } else {
-            64 << 20
+            128 << 20
         };
         let mut shared_cache = LruCache::new(cache_cap);
         let mut rem_top = counts.clone();
@@ -1840,8 +1840,11 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
     } else {
         2 << 20
     };
-    // Unpacked data goes to blocks of this size, whatever the size of the files.
-    let pool_block = if small_mem { 1 << 20 } else { 2 << 20 };
+    // Unpacked data goes to blocks of up to this size, sorted by kind among stretches of `pool_reach` bytes. A
+    // game that is read in order needs the blocks of one stretch at a time, or two.
+    let pool_block: usize = if small_mem { 1 << 20 } else { 2 << 20 };
+    let pool_most: usize = if small_mem { 1 << 20 } else { 7 << 20 };
+    let pool_reach: usize = if small_mem { 8 << 20 } else { 64 << 20 };
     let base_pool_cap: usize = if small_mem { 8 << 20 } else { 128 << 20 };
 
     // In multi-game mode, pre-learn unambiguous neighbor relationships across all games so
@@ -2084,22 +2087,30 @@ fn pack_ncm_inputs(dst: &mut File, mut inputs: Vec<(String, File)>, threads: usi
                         });
                         plans.push(places.collect());
                     }
-                    const LARGE: usize = 512 << 10;
                     let mut blocks: Vec<Vec<usize>> = Vec::new();
-                    let mut room = 0;
-                    for (i, item) in items.iter().enumerate() {
-                        // A large file on its own learns better alone. Codec 5 holds rows of small files.
-                        let large = |k: usize| {
-                            let rec = &valid[items[k].file].2;
-                            rec.codec != 5 && rec.raw.len() >= LARGE
-                        };
-                        let turn = i > 0 && items[i - 1].file != item.file && (large(i) || large(i - 1));
-                        if item.len > room || turn {
-                            blocks.push(Vec::new());
-                            room = pool_block.max(item.len);
+                    let mut sorted = Vec::with_capacity(items.len());
+                    while sorted.len() < items.len() {
+                        let first = sorted.len();
+                        let mut total = 0;
+                        let stretch = items[first..].iter().take_while(|i| {
+                            total += i.len;
+                            total <= pool_reach || total == i.len
+                        });
+                        let pieces: Vec<&[u8]> =
+                            stretch.map(|i| &valid[i.file].2.raw[i.at..i.at + i.len]).collect();
+                        for block in crate::kinds::sort(&pieces, pool_block, pool_most, threads) {
+                            blocks.push((sorted.len()..sorted.len() + block.len()).collect());
+                            sorted.extend(block.into_iter().map(|k| first + k));
                         }
-                        blocks.last_mut().unwrap().push(i);
-                        room -= item.len;
+                    }
+                    let mut place = vec![0; items.len()];
+                    sorted.iter().enumerate().for_each(|(to, &from)| place[from] = to);
+                    let mut old: Vec<_> = items.into_iter().map(Some).collect();
+                    let items: Vec<Item> = sorted.iter().map(|&i| old[i].take().unwrap()).collect();
+                    for p in plans.iter_mut().flatten() {
+                        if let Place::New(i) = p {
+                            *i = place[*i];
+                        }
                     }
 
                     // Bytes of a block, with the sound in it.

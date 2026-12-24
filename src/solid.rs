@@ -76,92 +76,6 @@ pub(crate) fn slice<'a>(data: &[u8], block: &'a [u8], n: usize) -> std::result::
     at.checked_add(n).and_then(|end| block.get(at..end)).ok_or_else(|| "slice outside its block".into())
 }
 
-/// About one 6-byte string in 64, whatever its place.
-fn features(x: &[u8]) -> Vec<u32> {
-    let mut h = 0u64;
-    let mut out = Vec::new();
-    for &b in x {
-        h = (h << 1).wrapping_add(crate::dedup::GEAR[b as usize]);
-        if h >> 58 == 0 {
-            out.push((h >> 24) as u32 ^ h as u32);
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-/// Shares games out into blocks of `cap` bytes at most, those that have much in common together.
-///
-/// Families grow along the strongest links first, as long as they fit in a block. The largest then choose their
-/// block first: the one that shares most with them.
-fn arrange(sizes: &[usize], features: &[Vec<u32>], cap: usize) -> Vec<Vec<usize>> {
-    let n = sizes.len();
-    let mut holders: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (i, f) in features.iter().enumerate() {
-        for &h in f {
-            holders.entry(h).or_default().push(i as u32);
-        }
-    }
-    // Strings that everybody has say nothing and cost time.
-    holders.retain(|_, l| (2..500).contains(&l.len()));
-
-    // Share of the strings that two games have in common.
-    let mut links: Vec<(u32, u32, u32)> = Vec::new();
-    let mut shared = vec![0u32; n];
-    let mut near = Vec::new();
-    for i in 0..n {
-        for &j in features[i].iter().filter_map(|h| holders.get(h)).flatten().filter(|&&j| j as usize > i) {
-            if shared[j as usize] == 0 {
-                near.push(j);
-            }
-            shared[j as usize] += 1;
-        }
-        for j in near.drain(..) {
-            let k = std::mem::take(&mut shared[j as usize]);
-            if k >= 8 {
-                let both = features[i].len() + features[j as usize].len();
-                links.push(((u64::from(k) * 100_000 / both as u64) as u32, i as u32, j));
-            }
-        }
-    }
-    links.sort_unstable_by_key(|&(k, i, j)| (std::cmp::Reverse(k), i, j));
-
-    // A family is named after its first game. Relatives stay side by side in it.
-    let mut family: Vec<usize> = (0..n).collect();
-    let mut families: Vec<(usize, Vec<usize>)> = (0..n).map(|i| (sizes[i], vec![i])).collect();
-    for (_, i, j) in links {
-        let (a, b) = (family[i as usize], family[j as usize]);
-        if a != b && families[a].0 + families[b].0 <= cap {
-            let (a, b) = (a.min(b), a.max(b));
-            let (size, games) = std::mem::take(&mut families[b]);
-            games.iter().for_each(|&g| family[g] = a);
-            families[a].0 += size;
-            families[a].1.extend(games);
-        }
-    }
-    families.retain(|f| !f.1.is_empty());
-    families.sort_by_key(|f| std::cmp::Reverse(f.0));
-
-    let mut blocks: Vec<(usize, Vec<usize>, HashSet<u32>)> = Vec::new();
-    for (size, games) in families {
-        let common: HashSet<u32> =
-            games.iter().flat_map(|&g| &features[g]).copied().filter(|h| holders.contains_key(h)).collect();
-        let best = (0..blocks.len())
-            .filter(|&b| blocks[b].0 + size <= cap)
-            .max_by_key(|&b| (common.intersection(&blocks[b].2).count(), std::cmp::Reverse(b)));
-        match best {
-            Some(b) => {
-                blocks[b].0 += size;
-                blocks[b].1.extend(games);
-                blocks[b].2.extend(common);
-            }
-            None => blocks.push((size, games, common)),
-        }
-    }
-    blocks.into_iter().map(|b| b.1).collect()
-}
-
 /// What a game takes in a block.
 pub(crate) struct Known {
     /// Size of the game itself, and of its data in the block.
@@ -205,7 +119,7 @@ pub(crate) fn survey<'a>(
         let x = read_game(paths[i])?;
         let size = x.len();
         let raw = open(ws, &x).map_or(x, |o| o.0);
-        Ok(Known { size, room: raw.len(), features: features(&raw) })
+        Ok(Known { size, room: raw.len(), features: crate::kinds::features(&raw) })
     })
 }
 
@@ -220,7 +134,7 @@ pub(crate) fn pack(dst: &mut File, files: &[(String, PathBuf)], known: Vec<Known
     };
     let sizes: Vec<_> = known.iter().map(|k| k.size).collect();
     let (rooms, shared): (Vec<_>, Vec<_>) = known.into_iter().map(|k| (k.room, k.features)).unzip();
-    let blocks = arrange(&rooms, &shared, MAX_BLOCK);
+    let blocks = crate::kinds::blocks(&rooms, &shared, MAX_BLOCK);
     drop(shared);
 
     let mut writer = collection::Writer::new(dst)?;
@@ -508,32 +422,6 @@ mod tests {
             std::fs::write(&archive, &bad).unwrap();
             assert!(crate::integrity::verify(&path, None).is_err(), "{at}");
         }
-    }
-
-    #[test]
-    fn families_stay_together() {
-        // Sixty families of four versions, listed version by version.
-        let version = |k: usize| {
-            let mut x = noise(k as u64 % 60 + 1, 20_000 + 700 * (k % 60));
-            x[5000..5200].copy_from_slice(&noise(1000 + k as u64, 200));
-            x
-        };
-        let games: Vec<_> = (0..240).map(version).collect();
-        let sizes: Vec<_> = games.iter().map(Vec::len).collect();
-        let strings: Vec<_> = games.iter().map(|x| features(x)).collect();
-        let cap = 600_000;
-        let blocks = arrange(&sizes, &strings, cap);
-        let mut at = vec![usize::MAX; games.len()];
-        for (b, block) in blocks.iter().enumerate() {
-            assert!(block.iter().map(|&i| sizes[i]).sum::<usize>() <= cap);
-            for &i in block {
-                assert_eq!(std::mem::replace(&mut at[i], b), usize::MAX, "twice");
-            }
-        }
-        assert!((0..240).all(|i| at[i] == at[i % 60] && at[i] != usize::MAX));
-        assert!(blocks.len() <= sizes.iter().sum::<usize>() / cap * 5 / 4 + 1, "{} blocks", blocks.len());
-        assert!(arrange(&[], &[], cap).is_empty());
-        assert_eq!(arrange(&[5, 7], &[vec![], vec![]], 10).len(), 2);
     }
 
     #[test]

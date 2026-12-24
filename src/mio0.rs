@@ -528,14 +528,19 @@ impl Style {
     pub const Nitro: Self = Self(8 | Self::NEAREST | Self::GREEDY);
     /// Bottom LZ: distances from 3 to 4098.
     pub const Blz: Self = Self(16 | Self::NEAREST | Self::GREEDY);
+    /// Bottom LZ written from the start of the file, so that matches are the longest seen from their other end.
+    /// This model is exact or not used at all: it has no overrides.
+    pub const Ahead: Self = Self(24);
     const NEAREST: u8 = 1;
     /// Distance 1 is never used (video memory takes 16-bit writes only).
     const FAR: u8 = 2;
+    /// The same flag for bottom LZ, whose distances are never so short: a match and its source never overlap.
+    const APART: u8 = 2;
     const GREEDY: u8 = 4;
 
     fn from_id(id: u8) -> Result<Self, String> {
         match id {
-            0 | 1 | 8..=23 => Ok(Self(id)),
+            0 | 1 | 8..=24 => Ok(Self(id)),
             _ => Err("bad slide style".into()),
         }
     }
@@ -620,12 +625,13 @@ impl SlideMatcher {
         const NONE: usize = usize::MAX;
         let mut best_pos = NONE;
         let mut cand = self.head[Self::hash3(raw, pos)];
+        let apart = style.0 >= 16 && style.has(Style::APART);
         // LZ11 matches are long: bound the comparisons of one search (part of the format).
         let mut work = if style.0 >= 8 { 1 << 17 } else { usize::MAX };
         while cand >= min_pos as i32 {
             let c = cand as usize;
             if c < last && raw[c + best_len - 1] == raw[pos + best_len - 1] && raw[c] == raw[pos] {
-                let l = common(raw, c, pos, max_len);
+                let l = common(raw, c, pos, if apart { max_len.min(pos - c) } else { max_len });
                 let Some(rest) = work.checked_sub(l) else {
                     break;
                 };
@@ -848,14 +854,67 @@ fn common(raw: &[u8], a: usize, b: usize, max: usize) -> usize {
     l
 }
 
+impl SlideMatcher {
+    /// Tokens of `raw` in the `Ahead` style, last first, until `take` refuses one.
+    ///
+    /// The encoder keeps the nearest of the longest matches, stops at the first of 19 bytes and writes 18 of them.
+    fn ahead(&mut self, raw: &[u8], mut take: impl FnMut(Token) -> bool) -> bool {
+        const FAR: usize = WINDOW + 1;
+        self.head.fill(-1);
+        // Distance from the end of each group of three bytes to the previous one of the same hash, 0 if out of reach.
+        let mut link = vec![0u16; raw.len() + 1];
+        for end in 3..=raw.len() {
+            let last = &mut self.head[Self::hash3(raw, end - 3)];
+            if *last >= 0 && end - *last as usize <= FAR {
+                link[end] = (end - *last as usize) as u16;
+            }
+            *last = end as i32;
+        }
+        let mut end = raw.len();
+        while end > 0 {
+            let (mut dist, mut len) = (0, 2);
+            let mut c = end;
+            while link[c] != 0 && len < 19 {
+                c -= usize::from(link[c]);
+                let d = end - c;
+                if d > FAR {
+                    break;
+                }
+                let max = d.min(c).min(19);
+                if max > len && raw[c - 1 - len] == raw[end - 1 - len] {
+                    let l = (0..max).take_while(|k| raw[c - 1 - k] == raw[end - 1 - k]).count();
+                    if l > len {
+                        (dist, len) = (d, l);
+                    }
+                }
+            }
+            let token = if dist == 0 { Token::Literal } else { Token::Match(dist as u16, len.min(18) as u16) };
+            if !take(token) {
+                return false;
+            }
+            end -= if dist == 0 { 1 } else { len.min(18) };
+        }
+        true
+    }
+}
+
 /// Patch: style, header peculiarities, then `(tokens predicted right: varint, override)` pairs
 /// where an override is `0` for a literal, else `len - 2: varint, dist - 1: u16 LE`.
 /// `style` is tried first and updated to the best one, so that neighbours start from it.
 pub fn encode_patch(m: &mut SlideMatcher, parsed: &Parsed, style: &mut Style) -> Vec<u8> {
+    if parsed.layout == Layout::Blz {
+        let mut actual = parsed.tokens.iter().rev();
+        if m.ahead(&parsed.raw, |t| actual.next() == Some(&t)) {
+            return vec![Style::Ahead.0];
+        }
+    }
     let mut best;
     if parsed.layout.nitro() {
-        let far = parsed.layout != Layout::Blz
-            && !parsed.tokens.iter().any(|t| matches!(t, Token::Match(1, _)));
+        let blz = parsed.layout == Layout::Blz;
+        let far = !parsed.tokens.iter().any(|&t| match t {
+            Token::Match(dist, len) => dist == 1 || (blz && len > dist),
+            Token::Literal => false,
+        });
         let first = style.0 & !Style::FAR | if far { Style::FAR } else { 0 };
         best = overrides(m, parsed, Style(first), parsed.consumed);
         *style = Style(first);
@@ -953,6 +1012,18 @@ pub fn reconstruct(
         }
     }
     let side = &patch[..patch.len() - p.len()];
+    if style == Style::Ahead {
+        if layout != Layout::Blz || !p.is_empty() {
+            return Err("bad slide style".into());
+        }
+        let mut tokens = Vec::with_capacity(raw.len() / 4);
+        m.ahead(raw, |t| {
+            tokens.push(t);
+            true
+        });
+        tokens.reverse();
+        return build(layout, raw, &tokens, side);
+    }
     m.reset(style);
     let max_len = layout.max_len(side);
     let mut tokens = Vec::with_capacity(raw.len() / 4);
