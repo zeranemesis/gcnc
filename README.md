@@ -17,7 +17,10 @@ iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
 - **RNC ProPack** (methods 1 and 2) and **RefPack** (Electronic Arts) streams are unpacked and rebuilt byte for byte (`src/rnc.rs`, `src/refpack.rs`).
 - **DEFLATE streams** (zlib, gzip, headerless) are isolated in every kind of image before any cut.
 - **3DS**: the archives of Level-5, Good-Feel (`GFCP`) and CRI (`CRILAYLA`) are unpacked and rebuilt byte for byte (`src/studio_lz.rs`), and
-  more `Yaz0` and `LZ11` encoders are modelled exactly. Unpacked files share blocks of 2 MiB; recipes (record 24) refer to slices of them.
+  more `Yaz0` and `LZ11` encoders are modelled exactly. Unpacked files share long blocks; recipes (record 24) refer
+  to slices of them.
+- **Mario & Luigi (3DS)**: the files of `BG4` archives, and the packed main program of 3DS games, are unpacked and rebuilt byte for byte (`src/blz.rs`).
+- **Sorted blocks**: unpacked data that repeats itself, then data of the same kind, goes side by side (`src/kinds.rs`), whatever its place in the game.
 - **3DS and DS sound**: DSP and IMA streams with a header are followed by the exact decoder and three linear neurons (`src/tracks.rs`, `src/follow.rs`).
 - **Libraries of small games** (NES, SNES, Game Boy, Mega Drive..., plain or in zips): `folder` puts them in one archive, similar games
   side by side in long blocks (`src/solid.rs`, record 23). Bit-plane tiles (NES, SNES, Game Boy), SNES `BRR` sound and `RNC` streams
@@ -26,6 +29,29 @@ iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
 - **`native-neuro folder <games> <archives> [threads]`** packs a whole folder and its subfolders, groups similar games and resumes. Sources are only read.
 - **GameCube LZ formats** without a signature (Okumura LZSS, Mario Party archives, PRS) are unpacked and rebuilt byte for byte (`src/disc_lz.rs`).
 - 0.26 reads `GC12` and earlier. It refuses `GC13`, written only by the 0.24 test version. See the [release notes](docs/RELEASE-NOTES-0.26.0.md).
+
+## Tests of 0.26
+
+Measured on a small PC (Intel N100, 4 cores, 7.7 GB of RAM, Windows 11), games read from a network disk, one run per game. Every game of
+this table was extracted and compared with the original: identical. The figures come from successive builds of 0.26; "before" is an
+earlier one.
+
+| Game or folder | Original (MB) | Before (MB) | **0.26 (MB)** | Saved | Compression | Extraction |
+|---|---:|---:|---:|---:|---:|---:|
+| 3 537 NES games, one archive | 723.9 | – | **124.6** | 82.8 % | 284 s | – |
+| 948 SNES games, one archive, and 6 alone | 1547.6 | – | **695.8** | 55.0 % | 1254 s | – |
+| Mario Party - Island Tour (3DS) | 536.9 | 183.7 | **170.8** | 68.2 % | 225.0 s | 83.9 s |
+| Zelda - A Link Between Worlds (3DS) | 1073.7 | 474.1 | **397.1** | 63.0 % | 598.8 s | 276.9 s |
+| Mario Party 4 (GameCube) | 607.3 | 229.1 | **223.0** | 63.3 % | 296.3 s | 111.0 s |
+| Mario & Luigi - Paper Jam (3DS) | 536.9 | 348.9 | **281.4** | 47.6 % | 404.8 s | to be redone |
+| Perfect Dark (N64) | 33.6 | 24.9 | **24.3** | 27.6 % | 41.6 s | 16.9 s |
+| Kirby Air Ride (GameCube) | 676.3 | 510.9 | **510.9** | 24.5 % | 456.9 s | 187.5 s |
+
+Averages over a library, games taken at regular intervals: 39.1 % saved on 54 N64 games, 59.9 % on 48 DS games. These are not the best
+cases only: sound and video already compressed with loss hardly shrink. All measurements, with their limits, are in the
+[release notes](docs/RELEASE-NOTES-0.26.0.md).
+
+The 135 unit tests run with and without SIMD on Windows, Linux and macOS in the GitHub workflow (`.github/workflows/ci.yml`).
 
 ## 100% Pure-Integer Neural Engine (`GC12` / `ncm`) in 0.23
 

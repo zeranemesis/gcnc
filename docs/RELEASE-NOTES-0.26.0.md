@@ -20,13 +20,62 @@ Moyenne simple, avec la 0.26 :
 Les archives de ce tirage ont été relues par le programme à la création, mais les jeux n'ont pas été extraits un par un.
 Dans les jeux les moins réduits, ce sont surtout des vidéos (Bink, VX, MODS) et du son déjà compressés avec perte.
 
+## Nouveau depuis la 0.25 : tri des données déballées
+
+Les fichiers déballés d'un jeu (3DS, GameCube, Nintendo 64, DS) étaient compressés dans l'ordre du disque. Ils sont maintenant triés
+(`src/kinds.rs`) :
+
+1. Les morceaux qui se répètent forment des familles et restent ensemble.
+2. Les familles de même nature (images, modèles, textes, programmes…) se suivent, d'après de simples statistiques entières.
+3. Un bloc fait 2 Mio. Il continue jusqu'à 7 Mio seulement si la suite répète ce qu'il contient déjà.
+
+Le tri se fait par tranches de 64 Mio, pour que la lecture n'ait besoin que d'une ou deux tranches à la fois. En lecture directe
+(`latency`, comme un émulateur), les blocs communs sont décodés à plusieurs et gardés en mémoire, jusqu'à 96 Mio.
+
+Une mesure par jeu et par version, à la suite sur le même Intel N100. Les jeux du tableau sont restitués à l'octet près par les deux versions.
+
+| Jeu | Original (Mo) | Avant (Mo) | **Maintenant (Mo)** | Compression | Extraction |
+|---|---:|---:|---:|---:|---:|
+| Mario Party - Island Tour (3DS) | 536.9 | 183.7 | **170.8** | 219.9 → 225.0 s | 84.4 → 83.9 s |
+| Mario Party 4 (GameCube) | 607.3 | 229.1 | **223.0** | 300.9 → 296.3 s | 115.4 → 111.0 s |
+| Kirby Air Ride (GameCube) | 676.3 | 510.9 | **510.9** | 469.3 → 456.9 s | 187.8 → 187.5 s |
+| Perfect Dark (N64) | 33.6 | 24.9 | **24.3** | 40.3 → 41.6 s | 16.6 → 16.9 s |
+| Bug's Life, A (N64) | 12.6 | 8.8 | **8.5** | 20.2 → 22.5 s | 8.4 → 8.9 s |
+| Iggy's Reckin' Balls (N64) | 8.4 | 3.2 | **3.0** | 7.1 → 7.8 s | 2.7 → 3.3 s |
+| NBA Live 2000 (N64) | 16.8 | 11.19 | **11.23** | 18.3 → 19.6 s | 8.0 → 7.8 s |
+
+Inazuma Eleven GO - Wildfire (3DS, 4 295 Mo) passe de 2 178.4 à 2 116.0 Mo. Son archive a été relue par le programme à la création, mais
+le jeu n'a pas été extrait à part, et les temps des deux versions ne sont pas comparables.
+
+Sur dix jeux N64 tirés à intervalle régulier, six ne changent pas, trois gagnent de 2.7 à 5.2 % et un perd 0.4 %. Les jeux DS essayés
+ne changent presque pas : ils ont peu de données compressées. Trier aussi les données qui n'étaient pas compressées n'a rien apporté
+sur sept jeux GameCube.
+
+## Nouveau depuis la 0.25 : jeux Mario & Luigi et programmes 3DS
+
+1. **Archives `BG4`** (Mario & Luigi sur 3DS) : leurs fichiers compressés sont déballés puis reconstruits à l'octet près (`src/blz.rs`).
+   Le programme d'origine est rejoué : aucune erreur sur les 2,7 millions de choix contrôlés, et les 2 492 fichiers des deux extraits
+   ci-dessous sont reproduits sans correction.
+2. **Programme principal des jeux 3DS** (`.code`) : il est compressé dans 17 des 20 jeux examinés. Les 11 essayés sont reproduits avec
+   moins de 10 octets de réglage chacun.
+
+| Données | Original (Mo) | Avant (Mo) | **Maintenant (Mo)** | Compression | Extraction |
+|---|---:|---:|---:|---:|---:|
+| Mario & Luigi - Superstar Saga, extrait de 100 Mio | 104.9 | 65.0 | **43.7** | 92.0 → 96.9 s | 46.7 → 39.6 s |
+| Mario & Luigi - Paper Jam, extrait de 100 Mio | 104.9 | 75.6 | **60.8** | 62.8 → 58.1 s | 29.6 → 24.1 s |
+| Mario & Luigi - Paper Jam, jeu entier | 536.9 | 348.9 | **281.4** | 395.4 → 404.8 s | 180.6 → non mesurée |
+
+Les extraits et le jeu entier sont restitués à l'octet près. L'extraction du jeu entier a pris 437 s, mais le PC manquait alors de mémoire
+et faisait d'autres travaux : ce temps n'est pas comparable et reste à refaire. « Superstar Saga » et « Dream Team » n'ont pas été
+mesurés en entier.
+
 ## Nouveau depuis la 0.25 : Nintendo 3DS
 
 1. **Archives des studios** (`src/studio_lz.rs`), déballées puis reconstruites à l'octet près : Level-5 (Inazuma Eleven), Good-Feel
    (Kirby's Extra Epic Yarn) et CRI `CRILAYLA` (Mario & Sonic). Le programme d'origine est rejoué : aucune correction n'a été
    nécessaire sur 8,4 millions de choix Level-5 et 3,5 millions de choix Good-Feel ; environ un choix sur 500 pour CRI.
 2. **Yaz0 et LZ11** : trois autres programmes d'origine sont reconnus (Mario Kart 7, Zelda A Link Between Worlds, Kirby Planet Robobot).
-3. **Blocs communs** : les fichiers déballés d'un jeu partagent des blocs de 2 Mio, au lieu d'un petit bloc chacun.
+3. **Blocs communs** : les fichiers déballés d'un jeu partagent de grands blocs, au lieu d'un petit bloc chacun.
 4. **Son** : les flux DSP et IMA qui ont un en-tête (3DS, Wii, DS) sont suivis par leur décodeur exact et trois neurones linéaires.
 
 Quatre jeux entiers, une mesure par jeu et par version, à la suite sur un Intel N100 (4 cœurs), lecture sur le disque réseau. « Avant »
@@ -123,7 +172,7 @@ Sur huit cartouches, 9 542 flux ont été essayés et tous sont reproduits, plus
 
 - Les archives `GC12` et antérieures restent lisibles.
 - **Les archives `GC13`, produites par la version d'essai 0.24, sont refusées** avec un message clair. Extrayez-les avec la 0.24.
-- Les versions antérieures à la 0.25 ne lisent pas `GC14`. La 0.25 refuse les archives 0.26 qui contiennent des flux RNC.
+- Les versions antérieures à la 0.25 ne lisent pas `GC14`. La 0.25 ne lit pas les archives 0.26 qui utilisent les nouveautés ci-dessus.
 
 ## Mesures de la 0.25
 
@@ -162,5 +211,6 @@ l'octet près par les deux versions.
 ## Limites
 
 - Metroid Prime 2 (LZO), Viewtiful Joe et Sonic Riders gardent leurs données compressées telles quelles.
-- Les 130 tests passent avec AVX2 et sans AVX2 sous Windows x64. Les chemins ARM NEON, WebAssembly et les versions 32 bits n'ont pas été exécutés.
+- GitHub exécute les 135 tests sous Windows x64, Linux x64 et macOS ARM64, avec et sans instructions SIMD. Les versions WebAssembly, Android
+  et 32 bits sont compilées, mais pas exécutées.
 - Les autres limites de la 0.24 restent valables.
