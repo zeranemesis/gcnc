@@ -70,6 +70,7 @@ pub(crate) struct Follow {
     started: bool,
     sides: Vec<Channel>,
     ima: bool,
+    brr: bool,
     count: usize,
     ch: usize,
     /// Byte of the frame and time of the next sample.
@@ -93,6 +94,7 @@ impl Follow {
             started: false,
             sides: Vec::new(),
             ima: false,
+            brr: false,
             count: 0,
             ch: 0,
             place: 0,
@@ -132,8 +134,9 @@ impl Follow {
             self.place = rest % step;
             self.time = PAD + (turn * (step - 4) + self.place.saturating_sub(4)) * 2;
         } else {
-            self.place = rest % 8;
-            self.time = PAD + (turn * step + rest % step) / 8 * 14 + self.place.saturating_sub(1) * 2;
+            let (frame, samples) = if self.brr { (9, 16) } else { (8, 14) };
+            self.place = rest % frame;
+            self.time = PAD + (turn * step + rest % step) / frame * samples + self.place.saturating_sub(1) * 2;
         }
         true
     }
@@ -142,9 +145,10 @@ impl Follow {
         let t = &self.tracks[self.now];
         self.count = t.channels().min(MAX_CHANNELS);
         self.ima = matches!(t.kind, Kind::Ima { .. });
+        self.brr = t.kind == Kind::Brr;
         let turns = (t.phase as usize + t.len as usize).div_ceil(t.cycle() as usize);
         let one = if self.count == 1 { t.phase as usize + t.len as usize } else { turns * t.step as usize };
-        let size = PAD + if self.ima { one * 2 } else { one.div_ceil(8) * 14 } + SIDE;
+        let size = PAD + if self.ima || self.brr { one * 2 } else { one.div_ceil(8) * 14 } + SIDE;
         while self.sides.len() < self.count {
             self.sides.push(Channel {
                 table: [0; 16],
@@ -166,6 +170,9 @@ impl Follow {
         for (i, c) in self.sides[..self.count].iter_mut().enumerate() {
             if let Kind::Dsp(tables) = &t.kind {
                 c.table = tables[i];
+            }
+            if self.brr {
+                c.table[..8].copy_from_slice(&[0, 0, 1920, 0, 3904, -1920, 3680, -1664]);
             }
             for v in [&mut c.out, &mut c.rest] {
                 v.clear();
@@ -281,7 +288,8 @@ impl Follow {
                 _ => {}
             }
         }
-        c.head = b.into();
+        // The DSP order: predictor, then scale.
+        c.head = if self.brr { u32::from(b >> 4) | u32::from(b & 12) << 2 } else { b.into() };
         self.inside = 0;
         self.peak = 0;
     }
@@ -314,7 +322,7 @@ impl Follow {
     /// Whether the current byte is the last one of its frame.
     #[inline(always)]
     pub(crate) fn ends(&self) -> bool {
-        self.place % 8 == 7
+        if self.brr { self.place == 8 } else { self.place % 8 == 7 }
     }
     #[inline(always)]
     pub(crate) fn done(&mut self) {

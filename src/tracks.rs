@@ -9,6 +9,8 @@ pub enum Kind {
     Dsp(Vec<[i16; 16]>),
     /// Four bytes of state in front of each `step`, then one nibble per sample.
     Ima { channels: u8 },
+    /// Super Nintendo samples: frames of 9 bytes, a header then 16 nibbles.
+    Brr,
 }
 
 /// Part of a stream: `channels` in turn, `step` bytes each.
@@ -23,6 +25,8 @@ pub struct Track {
     pub kind: Kind,
 }
 
+/// Stands for the number of channels of `Kind::Brr` in a block.
+const BRR: u8 = 31;
 pub const MAX_CHANNELS: usize = 8;
 const MAX_STEP: u32 = 1 << 21;
 pub const MAX_TRACKS: usize = 4096;
@@ -32,6 +36,7 @@ impl Track {
         match &self.kind {
             Kind::Dsp(tables) => tables.len(),
             Kind::Ima { channels } => (*channels).into(),
+            Kind::Brr => 1,
         }
     }
     /// Bytes of a turn of all channels.
@@ -42,7 +47,7 @@ impl Track {
         (1..=MAX_CHANNELS).contains(&self.channels())
             && self.step >= 8
             && self.step <= MAX_STEP
-            && (self.step % 8 == 0 || matches!(self.kind, Kind::Ima { .. }))
+            && (self.step % 8 == 0 || !matches!(self.kind, Kind::Dsp(_)))
             && u64::from(self.phase) < self.cycle()
             && self.len > 0
     }
@@ -84,8 +89,9 @@ pub fn write(tracks: &[Track]) -> Vec<u8> {
         // The parts of a stream share their tables. A single turn needs no length.
         let same = before == Some(&t.kind);
         let once = t.channels() == 1 && t.phase == 0 && u64::from(t.step) == t.len;
-        let ima = matches!(t.kind, Kind::Ima { .. });
-        out.push(t.channels() as u8 | u8::from(ima) << 5 | u8::from(once) << 6 | u8::from(same) << 7);
+        let ima = !matches!(t.kind, Kind::Dsp(_));
+        let channels = if t.kind == Kind::Brr { BRR } else { t.channels() as u8 };
+        out.push(channels | u8::from(ima) << 5 | u8::from(once) << 6 | u8::from(same) << 7);
         number(&mut out, t.at - end);
         number(&mut out, t.len);
         if !once {
@@ -132,7 +138,9 @@ pub fn read(x: &[u8], n: usize) -> Option<(Vec<Track>, usize)> {
         let len = number(&mut rest)?;
         let (step, phase) = if head & 64 != 0 { (len, 0) } else { (number(&mut rest)?, number(&mut rest)?) };
         let channels = head & 31;
-        let kind = if head & 32 != 0 {
+        let kind = if head & 63 == 32 | BRR {
+            Kind::Brr
+        } else if head & 32 != 0 {
             Kind::Ima { channels }
         } else if head & 128 != 0 {
             out.last()?.kind.clone()
@@ -142,13 +150,57 @@ pub fn read(x: &[u8], n: usize) -> Option<(Vec<Track>, usize)> {
             Kind::Dsp(raw.chunks(32).map(table).collect())
         };
         let t = Track { at, len: len.into(), step, phase, kind };
-        if t.channels() != usize::from(channels) || !t.valid() || t.at + t.len > n as u64 {
+        if (t.kind != Kind::Brr && t.channels() != usize::from(channels)) || !t.valid() || t.at + t.len > n as u64 {
             return None;
         }
         end = t.at + t.len;
         out.push(t);
     }
     Some((out, x.len() - rest.len()))
+}
+
+/// Frames of the shortest sample worth following, and of the longest one that fits in the sound memory.
+const MIN_BRR: usize = 16;
+const MAX_BRR: usize = 65536 / 9;
+
+/// Super Nintendo samples have no other mark than their frames: a scale of 12 at most, and one bit at the end.
+pub fn find_brr(x: &[u8]) -> Vec<Track> {
+    let mut out = Vec::new();
+    let mut p = 0;
+    while p + 9 * MIN_BRR <= x.len() && out.len() < MAX_TRACKS {
+        let Some(n) = brr_frames(&x[p..]) else {
+            p += 1;
+            continue;
+        };
+        out.push(Track { at: p as u64, len: 9 * n as u64, phase: 0, step: 9 * n as u32, kind: Kind::Brr });
+        p += 9 * n;
+    }
+    out
+}
+
+/// Frames of the sample at the start of `x`, if it looks like one.
+fn brr_frames(x: &[u8]) -> Option<usize> {
+    let (mut busy, mut jumps, mut last) = (0, 0, *x.first()?);
+    for (i, f) in x.chunks_exact(9).take(MAX_BRR).enumerate() {
+        let (head, end) = (f[0], f[0] & 1 != 0);
+        // The loop bit does not change inside a sample.
+        if head > 0xCF || (!end && (head ^ last) & 2 != 0) {
+            return None;
+        }
+        busy += usize::from(head >= 0x20 && f[2..].iter().filter(|&&b| b != f[1]).count() >= 5);
+        jumps += usize::from((head >> 4).abs_diff(last >> 4));
+        last = head;
+        // Nor does it stay flat, and the scale changes slowly. Testing early keeps long empty areas quick.
+        let n = i + 1;
+        let fine = busy * 2 > n && jumps <= n * 2;
+        if end {
+            return (n >= MIN_BRR && fine).then_some(n);
+        }
+        if n % (2 * MIN_BRR) == 0 && busy * 4 < n {
+            return None;
+        }
+    }
+    None
 }
 
 /// Bounds-checked reads in either byte order.
@@ -419,6 +471,15 @@ mod tests {
             bad[i] ^= 0xFF;
             let _ = read(&bad, 5500);
         }
+    }
+
+    #[test]
+    fn empty_areas_are_searched_quickly() {
+        let start = std::time::Instant::now();
+        for b in [0u8, 0x20, 0xFF] {
+            assert!(find_brr(&vec![b; 8 << 20]).is_empty());
+        }
+        assert!(start.elapsed().as_secs() < 20);
     }
 
     #[test]

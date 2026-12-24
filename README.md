@@ -20,7 +20,8 @@ iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
   more `Yaz0` and `LZ11` encoders are modelled exactly. Unpacked files share blocks of 2 MiB; recipes (record 24) refer to slices of them.
 - **3DS and DS sound**: DSP and IMA streams with a header are followed by the exact decoder and three linear neurons (`src/tracks.rs`, `src/follow.rs`).
 - **Libraries of small games** (NES, SNES, Game Boy, Mega Drive..., plain or in zips): `folder` puts them in one archive, similar games
-  side by side in long blocks (`src/solid.rs`, record 23). **`native-neuro extract-all <archive> <folder>`** restores all of them.
+  side by side in long blocks (`src/solid.rs`, record 23). Bit-plane tiles (NES, SNES, Game Boy), SNES `BRR` sound and `RNC` streams
+  have their own models there. **`native-neuro extract-all <archive> <folder>`** restores all of them.
 - **`.zip`, `.gcz` and GameCube `.rvz` inputs** are opened in place. The archive holds the inner game, not its wrapper.
 - **`native-neuro folder <games> <archives> [threads]`** packs a whole folder and its subfolders, groups similar games and resumes. Sources are only read.
 - **GameCube LZ formats** without a signature (Okumura LZSS, Mario Party archives, PRS) are unpacked and rebuilt byte for byte (`src/disc_lz.rs`).

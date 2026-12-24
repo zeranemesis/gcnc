@@ -338,7 +338,10 @@ fn nitro_at(x: &[u8], i: usize) -> Option<Asset> {
 fn studio_at(x: &[u8], i: usize) -> bool {
     match x[i] {
         b'C' | b'G' if studio_lz::is_magic(&x[i..]) => true,
-        b => i % 4 == 0 && b & 7 == 1 && x[i + 3] < 4 && x[i + 4] < 128 && (b > 0x80 || x[i + 1..i + 4] != [0; 3]),
+        b if i % 4 == 0 && b & 7 == 1 => x
+            .get(i + 1..i + 5)
+            .is_some_and(|t| t[2] < 4 && t[3] < 128 && (b > 0x80 || t[..3] != [0; 3])),
+        _ => false,
     }
 }
 
@@ -768,8 +771,8 @@ pub fn rebuild(
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn rnc_and_refpack_are_found_on_every_console() {
+    /// Nine streams of `RNC` and `RefPack` with the same content.
+    pub(crate) fn streams() -> Vec<u8> {
         let mut ws = N64Workspace::default();
         let raw = asset(5, 40_000);
         let items = [
@@ -783,6 +786,32 @@ pub(crate) mod tests {
             big.extend([9, 8, 7, 6, 5]);
         }
         big.resize(big.len().next_multiple_of(4), 1);
+        big
+    }
+
+    /// A stream may seem to start in the last bytes of a segment.
+    #[test]
+    fn segments_may_end_anywhere() {
+        let mut ws = N64Workspace::default();
+        for n in 1..40 {
+            for b in [0, 1, 9, 0x10, 0x11, 0x78, 0x81, 0x89, b'C', b'G', b'M', b'R', b'Y', 0xFF] {
+                for order in [Order::Big, Order::Nitro, Order::Disc] {
+                    let mut x = vec![b; n];
+                    let _ = unpack(&mut ws, &x, order);
+                    x[..n - 1].fill(1);
+                    let _ = unpack(&mut ws, &x, order);
+                    x[n / 2..].fill(0);
+                    let _ = unpack(&mut ws, &x, order);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rnc_and_refpack_are_found_on_every_console() {
+        let mut ws = N64Workspace::default();
+        let raw = asset(5, 40_000);
+        let big = streams();
         for order in [Order::Big, Order::Swap16, Order::Swap32, Order::Nitro, Order::Disc] {
             let mut x = big.clone();
             order.swap(&mut x);

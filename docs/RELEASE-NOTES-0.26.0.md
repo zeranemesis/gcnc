@@ -48,13 +48,24 @@ côte à côte dans de longs blocs. Les jeux dans un `.zip` sont acceptés : l'a
 
 | Dossier | Jeux | Taille des jeux (Mo) | Fichiers sources (Mo) | **Archive (Mo)** | Économie sur les jeux | Économie sur les fichiers |
 |---|---:|---:|---:|---:|---:|---:|
-| NES (`.nes`) | 3 537 | 723.9 | 723.9 | **139.0** | 80.8 % | 80.8 % |
-| SNES (`.zip`) | 954 | 1 547.6 | 909.4 | **751.7** | 51.4 % | 17.3 % |
+| NES (`.nes`) | 3 537 | 723.9 | 723.9 | **124.6** | 82.8 % | 82.8 % |
+| SNES (`.zip`) | 954 | 1 547.6 | 909.4 | **695.8** | 55.0 % | 23.5 % |
 
 Les 3 537 jeux NES ont été extraits et comparés aux originaux : tous identiques. Ce dossier contient beaucoup de versions d'un même jeu
 (régions, traductions, modifications), d'où ce résultat. Sur la SNES, la plupart des jeux
 n'ont qu'une version, et beaucoup de cartouches sont déjà compressées. Six jeux trop gros ou sans extension ont leur propre archive.
-À quatre fils, la création avec contrôle a pris 4 minutes pour la NES et 20 pour la SNES.
+À quatre fils, la création avec contrôle a pris 4 min 44 pour la NES et 20 min 54 pour la SNES.
+
+Ce qui sert dans ces bibliothèques :
+
+1. **Regroupement** : les jeux qui ont le plus en commun forment des familles, qui restent entières autant que possible dans
+   un bloc de 8 Mio. C'est le plus gros gain sur la NES (137.2 → 124.7 Mo).
+2. **Images** : une entrée du mélangeur neuronal voit les pixels voisins dans les plans de bits des tuiles (8×8) de la NES et de la Super Nintendo,
+   au lieu des seuls octets précédents.
+3. **Son BRR** de la Super Nintendo : le décodeur exact est suivi, comme pour les sons DSP et IMA.
+4. **RNC** : les flux sont déballés aussi dans les bibliothèques. Ils sont dans 95 des 948 jeux SNES examinés.
+
+Sans ces quatre points, les mêmes dossiers donnaient 139.0 et 751.7 Mo, en 4 min 46 et 20 minutes environ.
 
 ## Nouveau depuis la 0.25 : flux RNC
 
@@ -151,5 +162,5 @@ l'octet près par les deux versions.
 ## Limites
 
 - Metroid Prime 2 (LZO), Viewtiful Joe et Sonic Riders gardent leurs données compressées telles quelles.
-- Les 126 tests passent avec AVX2 et sans AVX2 sous Windows x64. Les chemins ARM NEON, WebAssembly et les versions 32 bits n'ont pas été exécutés.
+- Les 130 tests passent avec AVX2 et sans AVX2 sous Windows x64. Les chemins ARM NEON, WebAssembly et les versions 32 bits n'ont pas été exécutés.
 - Les autres limites de la 0.24 restent valables.

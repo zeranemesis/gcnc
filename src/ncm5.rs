@@ -441,6 +441,8 @@ pub struct Ncm5Workspace {
     long: Vec<[u32; 4]>,
     short: Vec<[u32; 4]>,
     tiny: Vec<u32>,
+    /// Probabilities from the pixels around, for `Mode::Tiles`.
+    pixels: Vec<u16>,
     /// Sound streams of the block.
     tracks: Vec<crate::tracks::Track>,
     buf: Vec<u8>,
@@ -534,6 +536,7 @@ impl Ncm5Workspace {
             long: Vec::new(),
             short: Vec::new(),
             tiny: Vec::new(),
+            pixels: Vec::new(),
             tracks: Vec::new(),
             buf: Vec::new(),
         }
@@ -715,6 +718,50 @@ pub(crate) enum Mode {
     Voice(Codec),
     /// Streams with known tables, listed in the workspace.
     Dsp,
+    /// Cartridges whose pictures lie in bit planes, and sound streams like `Dsp`.
+    Tiles(Planes),
+}
+
+/// Where the bit planes of an 8x8 tile are. A pixel has one bit in each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Planes {
+    /// Super Nintendo, Game Boy, PC Engine: two planes in turn, one byte per row; the next two 16 bytes later.
+    Pairs,
+    /// NES: 8 bytes of a plane, then 8 of the other.
+    Apart,
+}
+impl Planes {
+    /// Bits of `picture`.
+    const BITS: usize = 15;
+    /// Known pixels around bit `7 - bp` of the next byte: `c0` holds the pixels on the left, `b` the bytes at
+    /// `back`, with the row above and the other planes of the same pixels.
+    #[inline(always)]
+    fn picture(self, b: &[u32; 5], c0: u32, bp: u32, rel: usize) -> usize {
+        let sh = 7 - bp;
+        let one = |v: u32| v >> sh & 1;
+        let two = |v: u32| v >> sh & 3;
+        let three = |v: u32| v << 1 >> sh & 7;
+        let left = c0 & 3;
+        let [b1, b2, ..] = *b;
+        (match self {
+            Self::Pairs => {
+                let [_, _, c, d, e] = *b;
+                (left | two(b1) << 2 | three(b2) << 4 | one(c) << 7 | two(d) << 8 | two(e) << 10 | (rel as u32 & 1) << 12)
+                    as usize
+            }
+            Self::Apart => {
+                let [_, _, c, d, e] = *b;
+                (left | three(b1) << 2 | one(b2) << 5 | three(c) << 6 | one(d) << 9 | one(e) << 10 | (rel as u32 & 15) << 11)
+                    as usize
+            }
+        }) & ((1 << Self::BITS) - 1)
+    }
+    fn back(self) -> [usize; 5] {
+        match self {
+            Self::Pairs => [1, 2, 15, 16, 17],
+            Self::Apart => [1, 2, 8, 9, 16],
+        }
+    }
 }
 
 /// Bytes in the longest ADPCM frame.
@@ -1252,9 +1299,18 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
         _ => None,
     };
     let mut follow = match mode {
-        Mode::Dsp => Some(crate::follow::Follow::new(std::mem::take(&mut ws.tracks))),
+        Mode::Dsp | Mode::Tiles(_) => Some(crate::follow::Follow::new(std::mem::take(&mut ws.tracks))),
         _ => None,
     };
+    let tiles = match mode {
+        Mode::Tiles(planes) => {
+            ws.pixels.clear();
+            ws.pixels.resize(1 << Planes::BITS, 32768);
+            Some((planes, planes.back()))
+        }
+        _ => None,
+    };
+    let sse_rate = if tiles.is_some() { 5 } else { 6 };
     let (mut fast, mut calm, mut just) = (0u32, 0u32, 0u32); // sizes of the last errors
     let mut heard = start; // bytes before this one went through `wave` or `voice`
 
@@ -1370,7 +1426,11 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
         let mut sound = false;
         match mode {
             Mode::Plain => {}
-            Mode::Dsp => {
+            Mode::Dsp | Mode::Tiles(_) => {
+                if let Some((planes, _)) = tiles {
+                    let plane = if planes == Planes::Pairs { rel } else { rel >> 3 };
+                    column = (b2 as usize >> 6 | (plane & 1) << 2) << 8;
+                }
                 let f = follow.as_mut().unwrap();
                 f.catch_up(&buf[start..], rel);
                 sound = f.seek(rel);
@@ -1444,7 +1504,9 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
         lits += 1;
         let rate_of = |shift: u32, limit: u32| (65536 / ((lits >> shift) + 6).min(limit)) as u16;
         let (slow, r1, r0) = (rate_of(5, 256), rate_of(3, 16), rate_of(2, 16));
-        let rates = [r1, slow, slow, slow, slow, slow, slow, r0];
+        let r7 = if tiles.is_some() { PIXEL_RATE } else { r0 };
+        let rates = [r1, slow, slow, slow, slow, slow, slow, r7];
+        let around = tiles.map(|(planes, at)| (planes, at.map(back)));
         let d1 = (b1 as usize) << 8;
         let turn = if turned { 4 } else { 0 };
         let sym = if I::ENC { u32::from(buf[pos].rotate_left(turn)) } else { 0 };
@@ -1490,7 +1552,12 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
                 let mut s = [0u8; H];
                 let mut ps = [0u16; 8];
                 ps[0] = ws.direct[d1 | c];
-                ps[7] = ws.direct[ORDER0 | c];
+                // Order 0 says little in long blocks.
+                let near = around.map(|(planes, b)| planes.picture(&b, c0, bp as u32, rel));
+                ps[7] = match near {
+                    Some(i) => ws.pixels[i],
+                    None => ws.direct[ORDER0 | c],
+                };
                 for i in 0..H {
                     s[i] = row[i][nib & 15];
                     ps[i + 1] = ws.maps[i][s[i] as usize];
@@ -1526,12 +1593,15 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
                 let t = (bit << 16) as i32;
                 S::train(&mut ws.mix_a[ma], x, ((t - squash(la) as i32) * 3) >> 4);
                 S::train(&mut ws.mix_b[mb], x, ((t - squash(lb) as i32) * 3) >> 4);
-                let near = si + usize::from(frac >= 128);
-                let v = ws.sse[near] as i32;
-                ws.sse[near] = (v + ((t - bit as i32 - v) >> 6)) as u16;
+                let bin = si + usize::from(frac >= 128);
+                let v = ws.sse[bin] as i32;
+                ws.sse[bin] = (v + ((t - bit as i32 - v) >> sse_rate)) as u16;
                 let np = S::nudge(ps, bit, rates);
                 ws.direct[d1 | c] = np[0];
-                ws.direct[ORDER0 | c] = np[7];
+                match near {
+                    Some(i) => ws.pixels[i] = np[7],
+                    None => ws.direct[ORDER0 | c] = np[7],
+                }
                 for i in 0..H {
                     ws.maps[i][s[i] as usize] = np[i + 1];
                     row[i][nib & 15] = NEXT[s[i] as usize][bit as usize];
@@ -1630,6 +1700,9 @@ fn run<I: Io, S: Simd>(ws: &mut Ncm5Workspace, buf: &mut [u8], start: usize, mod
     true
 }
 
+/// 1/20 of 65536.
+const PIXEL_RATE: u16 = 3277;
+
 /// Below this hit probability the expected byte only feeds the mixer.
 const GATE_MIN: u32 = 65536 / 4;
 
@@ -1710,6 +1783,8 @@ impl Mode {
             Self::Voice(Codec::Adx { stereo }) => 96 + u8::from(stereo),
             Self::Voice(Codec::Dtk) => 98,
             Self::Dsp => 99,
+            Self::Tiles(Planes::Pairs) => 102,
+            Self::Tiles(Planes::Apart) => 103,
             Self::Voice(Codec::Blind { size }) => 92 + size,
         }
     }
@@ -1725,6 +1800,8 @@ impl Mode {
             96 | 97 => Some(Self::Voice(Codec::Adx { stereo: id == 97 })),
             98 => Some(Self::Voice(Codec::Dtk)),
             99 => Some(Self::Dsp),
+            102 => Some(Self::Tiles(Planes::Pairs)),
+            103 => Some(Self::Tiles(Planes::Apart)),
             100 | 101 => Some(Self::Voice(Codec::Blind { size: id - 92 })),
             _ => None,
         }
@@ -1948,13 +2025,53 @@ pub fn encode_heard(ws: &mut Ncm5Workspace, x: &[u8], ctr: bool, tracks: &[crate
     out
 }
 
-/// Encode a block of up to 8 MiB as Record 21 or 0, without looking for sound or code.
-pub fn encode_long(ws: &mut Ncm5Workspace, x: &[u8]) -> Vec<u8> {
-    let payload = encode_as(ws, x, &[], Mode::Plain);
-    let coded = !payload.is_empty() && payload.len() + 2 < x.len();
-    let mut out = if coded { vec![21, 0] } else { vec![0] };
-    out.extend_from_slice(if coded { &payload } else { x });
-    out
+/// Console of a block of cartridges: it tells how pictures and sound are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Machine {
+    Nes,
+    Snes,
+    Other,
+}
+
+/// Encode a block of cartridges of up to 8 MiB as Record 21 or 0.
+pub fn encode_long(ws: &mut Ncm5Workspace, x: &[u8], machine: Machine) -> Vec<u8> {
+    ws.tracks.clear();
+    let mode = match machine {
+        Machine::Nes => Mode::Tiles(Planes::Apart),
+        Machine::Snes => Mode::Tiles(Planes::Pairs),
+        Machine::Other => detect_tiles(ws, x),
+    };
+    let notes = match mode {
+        Mode::Plain => Vec::new(),
+        _ => {
+            if machine == Machine::Snes {
+                ws.tracks = crate::tracks::find_brr(x);
+            }
+            crate::tracks::write(&ws.tracks)
+        }
+    };
+    let payload = encode_as(ws, x, &[], mode);
+    if payload.is_empty() || payload.len() + notes.len() + 2 >= x.len() {
+        return [&[0], x].concat();
+    }
+    [&[21, mode.id()], &notes[..], &payload].concat()
+}
+
+/// How pictures are stored, from eight windows of a block.
+fn detect_tiles(ws: &mut Ncm5Workspace, x: &[u8]) -> Mode {
+    const WINDOW: usize = 16 << 10;
+    let part = if x.len() <= 8 * WINDOW {
+        x.to_vec()
+    } else {
+        // Tiles keep their alignment.
+        (0..8).flat_map(|k| &x[((x.len() - WINDOW) * (2 * k + 1) / 16) & !31..][..WINDOW]).copied().collect()
+    };
+    let modes = [Mode::Plain, Mode::Tiles(Planes::Pairs), Mode::Tiles(Planes::Apart)];
+    let sizes = modes.map(|mode| match encode_as(ws, &part, &[], mode).len() {
+        0 => part.len(),
+        n => n,
+    });
+    modes[(0..3).min_by_key(|&i| sizes[i]).unwrap()]
 }
 
 /// Encode Record 22 (`[22, base_id (u32 LE), filter, payload]`) with `base` as history.
@@ -1998,7 +2115,7 @@ const MAX_BASED: usize = 2 << 20;
 pub fn decode_record(ws: &mut Ncm5Workspace, data: &[u8], n: usize) -> Result<Vec<u8>, String> {
     let (&filter, mut payload) = data.split_first().ok_or("short NCM5 record")?;
     ws.tracks.clear();
-    if filter == Mode::Dsp.id() {
+    if matches!(Mode::from_id(filter), Some(Mode::Dsp | Mode::Tiles(_))) {
         let (tracks, size) = crate::tracks::read(payload, n).ok_or("bad sound streams")?;
         ws.tracks = tracks;
         payload = &payload[size..];
@@ -2167,7 +2284,7 @@ mod tests {
         let mut seed = 5;
         let mut x = sample(20_000);
         x.extend((0..6000).map(|i| if i % 700 < 350 { 0x80 } else { noise(&mut seed) | 0x70 }));
-        for mode in (1..=255).filter_map(Mode::from_id).filter(|m| *m != Mode::Dsp) {
+        for mode in (1..=255).filter_map(Mode::from_id).filter(|m| !matches!(m, Mode::Dsp | Mode::Tiles(_))) {
             for n in [1, 2, 3, 26_000] {
                 let y = mode.arrange(&x[..n], false);
                 let packed = encode_as(&mut ws, y.as_deref().unwrap_or(&x[..n]), &[], mode);
@@ -2187,9 +2304,22 @@ mod tests {
         let tracks = [
             track(100, 9000, 3, 9000, Kind::Dsp(vec![table])),
             track(9101, 7000, 5, 512, Kind::Dsp(vec![table, [i16::MIN; 16]])),
-            track(17_000, 8999, 1, 64, Kind::Ima { channels: 2 }),
+            track(17_000, 7999, 1, 64, Kind::Ima { channels: 2 }),
+            track(25_000, 900, 4, 9000, Kind::Brr),
         ];
-        for keep in 0..=3 {
+        for keep in 0..=4 {
+            let heads = [Planes::Pairs, Planes::Apart].map(|p| {
+                let mode = Mode::Tiles(p);
+                ws.tracks = tracks[..keep].to_vec();
+                let packed = encode_as(&mut ws, &x, &[], mode);
+                let head = [&[mode.id()], &crate::tracks::write(&tracks[..keep])[..]].concat();
+                assert!(decode_record(&mut ws, &[&head[..], &packed].concat(), x.len()).unwrap() == x, "{mode:?}");
+                head
+            });
+            for mut junk in heads {
+                junk.extend((0..3000).map(|_| noise(&mut seed)));
+                decode_record(&mut ws, &junk, x.len()).unwrap();
+            }
             let rec = encode_heard(&mut ws, &x, false, &tracks[..keep]);
             assert!(rec[0] == 0 || decode_record(&mut ws, &rec[1..], x.len()).unwrap() == x);
             let mut junk = vec![Mode::Dsp.id()];
@@ -2199,11 +2329,90 @@ mod tests {
         }
     }
 
+    /// Super Nintendo samples: every filter, sounds of several lengths, noise between them.
+    fn cartridge(seed: &mut u64) -> (Vec<u8>, usize) {
+        let (mut x, mut sound) = (Vec::new(), 0);
+        for k in 0..40 {
+            let n = 20 + k * 3;
+            let mut past = [0i32; 2];
+            for f in 0..n {
+                let filter = f / 4 % 4;
+                let shift = 8 + (f / 10 % 2) as i32;
+                let flags = if f + 1 == n { 1 } else { 0 } | (k % 2 * 2) as u8;
+                x.push((shift << 4) as u8 | (filter << 2) as u8 | flags);
+                let mut nibble = |i: usize| {
+                    let (a, b) = [(0, 0), (1920, 0), (3904, -1920), (3680, -1664)][filter];
+                    let base = past[0] * a + past[1] * b >> 11;
+                    let v = (tone(f * 16 + i) / 3 - base + (1 << shift >> 1) >> shift).clamp(-8, 7);
+                    past = [(base + (v << shift)).clamp(-32768, 32767), past[0]];
+                    (v & 15) as u8
+                };
+                x.extend((0..8).map(|i| nibble(2 * i) << 4 | nibble(2 * i + 1)));
+            }
+            sound += n * 9;
+            x.extend((0..300).map(|_| noise(seed) | 1));
+        }
+        (x, sound)
+    }
+
+    #[test]
+    fn cartridges_keep_pictures_and_sound() {
+        let mut ws = Ncm5Workspace::new();
+        let mut seed = 9;
+        let (sounds, size) = cartridge(&mut seed);
+        let found = crate::tracks::find_brr(&sounds);
+        let bytes = found.iter().map(|t| t.len as usize).sum::<usize>();
+        assert!(bytes >= size && bytes < size + size / 10, "{bytes} of {size}");
+        // Round shapes of four colours, stored in both ways, with a little noise.
+        let mut pictures = |apart: bool| -> Vec<u8> {
+            (0..6000usize)
+                .flat_map(|t| {
+                    let mut tile = [0u8; 16];
+                    for y in 0..8 {
+                        for c in 0..8 {
+                            let (dx, dy) = ((t % 16 * 8 + c) as i32 - 64, (t / 16 * 8 + y) as i32 % 97 - 48);
+                            let far = dx * dx + dy * dy + i32::from(noise(&mut seed) >> 1) * 3;
+                            let colour = (far / 700 + t as i32 / 160) as usize & 3;
+                            for p in 0..2 {
+                                let at = if apart { y + 8 * p } else { 2 * y + p };
+                                tile[at] |= ((colour >> p & 1) << (7 - c)) as u8;
+                            }
+                        }
+                    }
+                    tile
+                })
+                .collect()
+        };
+        let (pairs, apart) = (pictures(false), pictures(true));
+        let all = [
+            ([&sounds[..], &pairs].concat(), Machine::Snes, 102),
+            (apart.clone(), Machine::Nes, 103),
+            (pairs, Machine::Other, 102),
+            (apart, Machine::Other, 103),
+        ];
+        for (x, machine, id) in &all {
+            let rec = encode_long(&mut ws, x, *machine);
+            assert_eq!(rec[..2], [21, *id], "{machine:?}");
+            let plain = encode_as(&mut ws, x, &[], Mode::Plain).len();
+            assert!(rec.len() * 100 < plain * 98, "{machine:?} {} {plain}", rec.len());
+            assert!(decode_record(&mut ws, &rec[1..], x.len()).unwrap() == *x, "{machine:?}");
+            let simd = std::mem::replace(&mut ws.simd, false);
+            assert!(encode_long(&mut ws, x, *machine) == rec, "{machine:?}");
+            assert!(decode_record(&mut ws, &rec[1..], x.len()).unwrap() == *x, "{machine:?}");
+            ws.simd = simd;
+        }
+        // Anything else loses next to nothing.
+        let x = sample(200_000);
+        let plain = encode_as(&mut ws, &x, &[], Mode::Plain).len();
+        assert!(encode_long(&mut ws, &x, Machine::Other).len() * 100 < plain * 101);
+        assert_eq!(encode_long(&mut ws, &[7], Machine::Snes), [0, 7]);
+    }
+
     #[test]
     fn unknown_modes_fail() {
         let mut ws = Ncm5Workspace::new();
         for id in 0..=255u8 {
-            let ok = matches!(id, 0..=16 | 64..=79 | 96..=98 | 100 | 101);
+            let ok = matches!(id, 0..=16 | 64..=79 | 96..=98 | 100..=103);
             let y = decode_record(&mut ws, &[id, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 64);
             assert!(ok || y.is_err(), "{id}");
         }

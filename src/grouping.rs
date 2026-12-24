@@ -187,7 +187,7 @@ fn libraries(
     let found = crate::solid::survey(small.iter().map(|g| g.path.as_path()), threads);
     let mut found = found.into_iter();
     small.retain_mut(|g| match found.next().unwrap() {
-        Ok(k) if k.0 as u64 == g.size => {
+        Ok(k) if k.size as u64 == g.size => {
             known.push(k);
             true
         }
