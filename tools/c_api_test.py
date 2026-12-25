@@ -198,25 +198,25 @@ def main() -> None:
             if fd_obj is not None:
                 fd_obj.close()
 
-        # 6. Verify 100% pure-neural GC13 (`ncm`) CLI + SIMD==scalar parity + C ABI Reader
+        # 6. Verify 100% pure-neural GC14 (`ncm`) CLI + SIMD==scalar parity + C ABI Reader
         ncm_simd = root / "ncm_simd.gcnc"
         ncm_scalar = root / "ncm_scalar.gcnc"
         run_cli(exe, ["ncm", str(ncm_simd), "4", str(g0), str(g1)])
         run_cli(exe, ["ncm", str(ncm_scalar), "1", str(g0), str(g1)], env_extra={"GCNC_SCALAR": "1"})
-        assert ncm_simd.read_bytes()[:4] == b"GC13", "expected GC13 magic"
-        assert sha256(ncm_simd) == sha256(ncm_scalar), "GC13 SIMD(4t) != GCNC_SCALAR(1t)!"
+        assert ncm_simd.read_bytes()[:4] == b"GC14", "expected GC14 magic"
+        assert sha256(ncm_simd) == sha256(ncm_scalar), "GC14 SIMD(4t) != GCNC_SCALAR(1t)!"
         assert lib.gcnc_verify(str(ncm_simd).encode("utf-8"), None) == 0
         assert lib.gcnc_game_count(str(ncm_simd).encode("utf-8")) == 2
         for gid, expected in ((0, d0), (1, d1)):
             h = lib.gcnc_open(str(ncm_simd).encode("utf-8"), gid)
-            assert h, f"gcnc_open failed on GC13 game {gid}"
+            assert h, f"gcnc_open failed on GC14 game {gid}"
             assert lib.gcnc_size(h) == len(expected)
             dst = ct.create_string_buffer(8192)
             assert lib.gcnc_read(h, 4096, dst, 8192) == 8192
             assert dst.raw == expected[4096 : 4096 + 8192]
             lib.gcnc_close(h)
 
-        print("[c_api_test] ALL CLI + C ABI + GCR1 + GC13 NCM + Unicode + Scalar checks PASSED!")
+        print("[c_api_test] ALL CLI + C ABI + GCR1 + GC14 NCM + Unicode + Scalar checks PASSED!")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# GCNC 0.15.0 • guide de transfert
+# Native Neuro 0.26.0 • guide de transfert
 
 > **Nouveautés 0.15.0 (moteur générique universel, vitesse & multiplateforme)** : nouveau cœur universel pur entier **`LzRange` (Record 10)** de classe LZMA (12 états, 4 distances répétées, `short-rep`, littéraux contextuels, early-bailout `< 1 ms` sur blocs chiffrés) avec **pré-filtres multi-architectures** (PPC, ARM32, **ARM64 `BL`**, **x86/x64 BCJ**, Stride 2/4/8) et **fusion de super-blocs 2–4 Mio préservant 100 % de la déduplication interne** (`512 Kio` en compact/32-bit/Android) — valable sur **n'importe quel jeu** (PC, Switch, PS1/PS2/PSP, 3DS, GC, Wii, NDS, Android). S'ajoutent dans `GCA4` : LFG GameCube 475:1 (Record 7), déduplication globale Yaz0 `.szs` + LZ11/`CPRS` VRAM-safe avec garde-fou anti-régression (Record 9), THP GOP 16, DSP-ADPCM GameCube (Record 6), runs uniformes 1 Mio, cache LRU en restauration, SIMD **ARM NEON** & **WASM SIMD128**, C ABI étendue (`include/gcnc.h`), `list --json`, et Android 15/16 (16 Kio). **+527,19 Mo gagnés vs 0.14 sur 16 jeux réels (15,48 Go, 16/16 positifs, +14,48 % sur 3DS/CIA/GC/NDS), décompression 37 % plus rapide au total et bibliothèques 3DS jusqu'à 3,06× plus rapides.** Rétrocompatibilité totale `GCA1`/`GCA2`/`GCA3`/`GCA4`/`GCI9`/`GCR1`.
 
@@ -21,7 +21,7 @@ Chaque tranche de 16 Mio est répartie en groupes entrelacés de 64 secteurs au 
 ## Préserver ses jeux
 
 1. Décompressez le ZIP du logiciel. Lancez Test-PC.cmd pour contrôler le lecteur avec une petite archive synthétique. Le test ordinaire et le test sans AVX2 doivent réussir. Ce test ne certifie pas tous les jeux.
-2. Ouvrez GCNC-Windows.exe, choisissez le jeu et cliquez sur Compresser. Pour une bibliothèque, utilisez Regrouper. Le logiciel vérifie une restauration complète contre les octets du ou des originaux avant de publier le résultat.
+2. Ouvrez NativeNeuro-Windows.exe, choisissez le jeu et cliquez sur Compresser. Pour une bibliothèque, utilisez Regrouper. Le logiciel vérifie une restauration complète contre les octets du ou des originaux avant de publier le résultat.
 3. Conservez l’original, ou une sauvegarde indépendante validée. Gardez aussi l’empreinte SHA-256 de référence ailleurs. Une archive et son empreinte sur le même disque peuvent disparaître ensemble.
 4. Copiez le fichier .gcnc et son fichier .gcnc.sha256 sur l’autre machine. La référence externe est créée par l’interface Windows. En ligne de commande et sur Android, conservez séparément le SHA-256 du fichier comme indiqué ci-dessous.
 5. Avec le lecteur 0.14, ouvrez l’archive et choisissez Vérifier. La commande décode toutes les images sans créer de seconde image complète. La comparaison avec la référence externe exige le fichier compagnon, ou une empreinte fournie en argument. Comparez l’empreinte de chaque jeu avec celle de l’original obtenue sur le premier PC.

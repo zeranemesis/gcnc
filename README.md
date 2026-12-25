@@ -10,7 +10,7 @@ iOS (`staticlib`) and WebAssembly (`wasm32-wasip1`).
 ## Neural engine v5 (`GC14` / `ncm`) in 0.26
 
 - **NCM v5 (`src/ncm5.rs`)**: online-learned pure-integer logistic mixing, no LZ77 and no embedded weights. One generic coder
-  serves encoding and decoding, with scalar and AVX2 paths tested bit-identical (the NEON path is written but not run yet). Records 21 (standalone) and 22 (with a base).
+  serves encoding and decoding, with scalar, AVX2 and ARM NEON paths tested bit-identical. Records 21 (standalone) and 22 (with a base).
 - **Sound**: online linear neurons follow the decoder of IMA, ADX, DTK, DSP, N64 and JAudio ADPCM, and predict 8 and 16-bit PCM.
 - **Cartridge streams**: N64 `MIO0`/`Yay0`/`Yaz0`/gzip/zlib/headerless DEFLATE, DS and GBA `LZ10`/`LZ11`, DS `BLZ` programs,
   all rebuilt byte for byte (`src/n64.rs`, `src/mio0.rs`, `src/blz.rs`).
